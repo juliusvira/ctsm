@@ -20,13 +20,16 @@ list(APPEND clm_sources
   column_varcon.F90
   decompMod.F90
   filterColMod.F90
+  FireMethodType.F90
   glc2lndMod.F90
   glcBehaviorMod.F90
   initSubgridMod.F90
+  initVerticalMod.F90
   landunit_varcon.F90
   lnd2glcMod.F90
   ncdio_utils.F90
   organicFileMod.F90
+  paramUtilMod.F90
   subgridAveMod.F90
   subgridWeightsMod.F90
   surfrdUtilsMod.F90

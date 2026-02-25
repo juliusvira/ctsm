@@ -41,7 +41,7 @@ EXAMPLES:
 
      To document a new tag
 
-     $ProgName clm4_5_2_r097 "Description of this tag"
+     $ProgName ctsm5.3.099 "Description of this tag"
 EOF
 }
 
@@ -67,7 +67,8 @@ if ( ! $opts{'update'} ) {
    $tag = $ARGV[0];
    $sum = $ARGV[1];
 
-   if ( $tag !~ /clm[0-9]\.[0-9]\.(dev[0-9][0-9][0-9]|[0-9][0-9])/ ) {
+   # Tags should be something like ctsm5.3.001 or ctsm5.3.0
+   if ( ($tag !~ /ctsm[0-9]\.[0-9]\.([0-9][0-9][0-9]|[0-9][0-9])/) && ($tag !~ /ctsm[0-9]\.([0-9])\.([0-9])/) ) {
      print "ERROR: bad tagname: $tag\n";
      usage();
    }
@@ -137,7 +138,7 @@ my $update = $opts{'update'};
 my $oldTag = "";
 while( $_ = <CL> ) {
   # If adding a new tag check that new tag name does NOT match any old tag
-  if (  $_ =~ /Tag name:[   ]*(clm.+)/ ) {
+  if (  $_ =~ /Tag name:[   ]*(ctsm.+)/ ) {
      $oldTag = $1;
      if ( (! $opts{'update'}) && ($tag eq $oldTag) ) {
         close( CL );
@@ -177,10 +178,10 @@ while( $_ = <CS> ) {
   # Find header line
   if ( $_ =~ /=====================/ ) {
      print FH $_;
-     my $format = "%16.16s %8.8s %10.10s %s\n";
+     my $format = "%18.18s %8.8s %10.10s %s\n";
      if ( $update ) {
        $_ = <CS>;
-       if ( /^(.{16}) (.{8}) (.{10}) (.+)$/ ) {
+       if ( /^(.{18}) (.{8}) (.{10}) (.+)$/ ) {
           $tag  = $1;
           $user = $2;
           $sum  = $4;

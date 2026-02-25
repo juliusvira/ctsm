@@ -17,16 +17,16 @@ module lnd2glcMod
   use shr_kind_mod    , only : r8 => shr_kind_r8
   use shr_infnan_mod  , only : nan => shr_infnan_nan, assignment(=)
   use shr_log_mod     , only : errMsg => shr_log_errMsg
-  use decompMod       , only : get_proc_bounds, bounds_type
+  use decompMod       , only : get_proc_bounds, bounds_type, subgrid_level_column
   use domainMod       , only : ldomain
-  use clm_varpar      , only : maxpatch_glcmec
-  use clm_varctl      , only : iulog
-  use clm_varcon      , only : spval, tfrz, namec
-  use column_varcon   , only : col_itype_to_icemec_class
-  use landunit_varcon , only : istice_mec, istsoil
+  use clm_varpar      , only : maxpatch_glc
+  use clm_varctl      , only : iulog, use_hillslope
+  use clm_varcon      , only : spval, tfrz
+  use column_varcon   , only : col_itype_to_ice_class
+  use landunit_varcon , only : istice, istsoil
   use abortutils      , only : endrun
-  use GlacierSurfaceMassBalanceMod, only : glacier_smb_type
   use TemperatureType , only : temperature_type
+  use WaterFluxBulkType   , only : waterfluxbulk_type
   use LandunitType    , only : lun                
   use ColumnType      , only : col
   use TopoMod         , only : topo_type
@@ -97,9 +97,9 @@ contains
 
     begg = bounds%begg; endg = bounds%endg
 
-    allocate(this%tsrf_grc(begg:endg,0:maxpatch_glcmec)) ; this%tsrf_grc(:,:)=0.0_r8
-    allocate(this%topo_grc(begg:endg,0:maxpatch_glcmec)) ; this%topo_grc(:,:)=0.0_r8
-    allocate(this%qice_grc(begg:endg,0:maxpatch_glcmec)) ; this%qice_grc(:,:)=0.0_r8
+    allocate(this%tsrf_grc(begg:endg,0:maxpatch_glc)) ; this%tsrf_grc(:,:)=0.0_r8
+    allocate(this%topo_grc(begg:endg,0:maxpatch_glc)) ; this%topo_grc(:,:)=0.0_r8
+    allocate(this%qice_grc(begg:endg,0:maxpatch_glc)) ; this%qice_grc(:,:)=0.0_r8
 
   end subroutine InitAllocate
 
@@ -120,23 +120,23 @@ contains
 
     begg = bounds%begg; endg = bounds%endg
 
-    this%qice_grc(begg:endg,0:maxpatch_glcmec) = spval
+    this%qice_grc(begg:endg,0:maxpatch_glc) = spval
     ! For this and the following fields, set up a pointer to the field simply for the
     ! sake of changing the indexing, so that levels start with an index of 1, as is
     ! assumed by histFileMod - so levels go 1:(nec+1) rather than 0:nec
-    data2dptr => this%qice_grc(:,0:maxpatch_glcmec)
+    data2dptr => this%qice_grc(:,0:maxpatch_glc)
     call hist_addfld2d (fname='QICE_FORC', units='mm/s', type2d='elevclas', &
          avgflag='A', long_name='qice forcing sent to GLC', &
          ptr_lnd=data2dptr, default='inactive')
 
-    this%tsrf_grc(begg:endg,0:maxpatch_glcmec) = spval
-    data2dptr => this%tsrf_grc(:,0:maxpatch_glcmec)
+    this%tsrf_grc(begg:endg,0:maxpatch_glc) = spval
+    data2dptr => this%tsrf_grc(:,0:maxpatch_glc)
     call hist_addfld2d (fname='TSRF_FORC', units='K', type2d='elevclas', &
          avgflag='A', long_name='surface temperature sent to GLC', &
          ptr_lnd=data2dptr, default='inactive')
 
-    this%topo_grc(begg:endg,0:maxpatch_glcmec) = spval
-    data2dptr => this%topo_grc(:,0:maxpatch_glcmec)
+    this%topo_grc(begg:endg,0:maxpatch_glc) = spval
+    data2dptr => this%topo_grc(:,0:maxpatch_glc)
     call hist_addfld2d (fname='TOPO_FORC', units='m', type2d='elevclas', &
          avgflag='A', long_name='topograephic height sent to GLC', &
          ptr_lnd=data2dptr, default='inactive')
@@ -146,7 +146,7 @@ contains
 
   !------------------------------------------------------------------------------
   subroutine update_lnd2glc(this, bounds, num_do_smb_c, filter_do_smb_c, &
-       temperature_inst, glacier_smb_inst, topo_inst, init)
+       temperature_inst, waterfluxbulk_inst, topo_inst, init)
     !
     ! !DESCRIPTION:
     ! Assign values to lnd2glc+
@@ -157,27 +157,45 @@ contains
     integer                , intent(in)    :: num_do_smb_c       ! number of columns in filter_do_smb_c
     integer                , intent(in)    :: filter_do_smb_c(:) ! column filter: columns where smb calculations are performed
     type(temperature_type) , intent(in)    :: temperature_inst
-    type(glacier_smb_type) , intent(in)    :: glacier_smb_inst
+    type(waterfluxbulk_type)   , intent(in)    :: waterfluxbulk_inst
     type(topo_type)        , intent(in)    :: topo_inst
     logical                , intent(in)    :: init               ! if true=>only set a subset of fields
     !
     ! !LOCAL VARIABLES:
     integer  :: c, l, g, n, fc                   ! indices
-    logical, allocatable :: fields_assigned(:,:) ! tracks whether fields have already been assigned for each index [begg:endg, 0:maxpatch_glcmec]
+    logical, allocatable :: fields_assigned(:,:) ! tracks whether fields have already been assigned for each index [begg:endg, 0:maxpatch_glc]
     real(r8) :: flux_normalization               ! factor by which fluxes should be normalized
 
     character(len=*), parameter :: subname = 'update_lnd2glc'
     !------------------------------------------------------------------------------
 
-    ! Initialize to reasonable defaults
+    ! Initialize to reasonable defaults. These values will be sent for gridcells /
+    ! columns outside the do_smb filter.
 
+    ! NOTE(wjs, 2018-07-03) qice should be 0 outside the do_smb filter to ensure conservation
     this%qice_grc(bounds%begg : bounds%endg, :) = 0._r8
+
+    ! NOTE(wjs, 2018-07-03) tsrf can be anything outside the do_smb filter; 0 deg C seems
+    ! as reasonable as anything (based on input from Bill Lipscomb and Gunter Leguy)
     this%tsrf_grc(bounds%begg : bounds%endg, :) = tfrz
+
+    ! NOTE(wjs, 2018-07-03) The topo values outside the do_smb filter could matter for
+    ! gridcells where we compute SMB for some but not all elevation classes (possibly
+    ! because we haven't even allocated memory for some elevation classes - i.e., if we're
+    ! not using the 'virtual' behavior in that gridcell). In glc2lndMod, we ensure that
+    ! this cannot occur for gridcells within the icemask (i.e., within the icemask, we
+    ! ensure that there are no points that have (non-virtual and compute-SMB)), so this
+    ! isn't a conservation issue, but it could still be important, e.g., for generating
+    ! appropriate forcings for a later dlnd-driven T compset. I'm not sure what is "right"
+    ! here. We've historically used 0 for this, and maybe that's as good as anything,
+    ! because it may lead to the 0 SMB values being ignored for the sake of vertical
+    ! interpolation, but I'm not sure about this. But maybe it would be better to use
+    ! topo at the center of each elevation class?
     this%topo_grc(bounds%begg : bounds%endg, :) = 0._r8     
   
     ! Fill the lnd->glc data on the clm grid
 
-    allocate(fields_assigned(bounds%begg:bounds%endg, 0:maxpatch_glcmec))
+    allocate(fields_assigned(bounds%begg:bounds%endg, 0:maxpatch_glc))
     fields_assigned(:,:) = .false.
 
     do fc = 1, num_do_smb_c
@@ -186,8 +204,8 @@ contains
       g = col%gridcell(c) 
 
       ! Set vertical index and a flux normalization, based on whether the column in question is glacier or vegetated.  
-      if (lun%itype(l) == istice_mec) then
-         n = col_itype_to_icemec_class(col%itype(c))
+      if (lun%itype(l) == istice) then
+         n = col_itype_to_ice_class(col%itype(c))
          flux_normalization = 1.0_r8
       else if (lun%itype(l) == istsoil) then
          n = 0  !0-level index (bareland information)
@@ -204,12 +222,21 @@ contains
       ! Make sure we haven't already assigned the coupling fields for this point
       ! (this could happen, for example, if there were multiple columns in the
       ! istsoil landunit, which we aren't prepared to handle)
-      if (fields_assigned(g,n)) then
+      !
+      ! BUG(wjs, 2022-07-17, ESCOMP/CTSM#204) We have a known bug in the handling of bare
+      ! land fluxes when we potentially have multiple vegetated columns in a grid cell.
+      ! The most common configuration where this is the case is when use_hillslope is
+      ! true. In order to allow hillslope hydrology runs to work for now, we are
+      ! bypassing this error check when use_hillslope is true - under the assumption
+      ! that, for now, people aren't going to be interested in SMB in a run with
+      ! hillslope hydrology. Once we resolve ESCOMP/CTSM#204, we should remove the '.and.
+      ! .not. use_hillslope' part of this conditional.
+      if (fields_assigned(g,n) .and. .not. use_hillslope) then
          write(iulog,*) subname//' ERROR: attempt to assign coupling fields twice for the same index.'
          write(iulog,*) 'One possible cause is having multiple columns in the istsoil landunit,'
          write(iulog,*) 'which this routine cannot handle.'
          write(iulog,*) 'g, n = ', g, n
-         call endrun(decomp_index=c, clmlevel=namec, msg=errMsg(sourcefile, __LINE__))
+         call endrun(subgrid_index=c, subgrid_level=subgrid_level_column, msg=errMsg(sourcefile, __LINE__))
       end if
 
       ! Send surface temperature, topography, and SMB flux (qice) to coupler.
@@ -221,7 +248,7 @@ contains
       this%tsrf_grc(g,n) = temperature_inst%t_soisno_col(c,1)
       this%topo_grc(g,n) = topo_inst%topo_col(c)
       if (.not. init) then
-         this%qice_grc(g,n) = glacier_smb_inst%qflx_glcice_col(c) * flux_normalization
+         this%qice_grc(g,n) = waterfluxbulk_inst%qflx_glcice_col(c) * flux_normalization
 
          ! Check for bad values of qice
          if ( abs(this%qice_grc(g,n)) > 1.0_r8) then
@@ -287,7 +314,7 @@ contains
 
     g = col%gridcell(c)
 
-    area_glacier = get_landunit_weight(g, istice_mec)
+    area_glacier = get_landunit_weight(g, istice)
 
     if (abs(area_glacier - 1.0_r8) < tol) then
        ! If the whole grid cell is glacier, then the normalization factor is arbitrary;

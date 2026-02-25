@@ -4,74 +4,216 @@ module CNVegNitrogenStateType
 
   use shr_kind_mod                       , only : r8 => shr_kind_r8
   use shr_infnan_mod                     , only : isnan => shr_infnan_isnan, nan => shr_infnan_nan, assignment(=)
-  use shr_log_mod                        , only : errMsg => shr_log_errMsg
-  use clm_varpar                         , only : ndecomp_cascade_transitions, ndecomp_pools, nlevcan
-  use clm_varpar                         , only : nlevdecomp_full, nlevdecomp
-  use clm_varcon                         , only : spval, ispval, dzsoi_decomp, zisoi
+  use clm_varcon                         , only : spval
   use landunit_varcon                    , only : istcrop, istsoil 
-  use clm_varctl                         , only : use_nitrif_denitrif, use_vertsoilc, use_century_decomp
-  use clm_varctl                         , only : iulog, override_bgc_restart_mismatch_dump
+  use clm_varctl                         , only : iulog
   use clm_varctl                         , only : use_crop
-  use CNSharedParamsMod                  , only : use_fun
+  use CNSharedParamsMod                  , only : use_fun, use_matrixcn
   use decompMod                          , only : bounds_type
   use pftconMod                          , only : npcropmin, noveg, pftcon
-  use SoilBiogeochemDecompCascadeConType , only : decomp_cascade_con
   use abortutils                         , only : endrun
   use spmdMod                            , only : masterproc 
   use LandunitType                       , only : lun                
   use ColumnType                         , only : col                
   use PatchType                          , only : patch                
   use dynPatchStateUpdaterMod, only : patch_state_updater_type
+  use atm2lndType    , only : atm2lnd_type
   use CNSpeciesMod   , only : CN_SPECIES_N
   use CNVegComputeSeedMod, only : ComputeSeedAmounts
+  use CropReprPoolsMod                       , only : nrepr, get_repr_hist_fname, get_repr_rest_fname, get_repr_longname
+  use ncdio_pio
   !
   ! !PUBLIC TYPES:
   implicit none
 
   private
 
-
+  type :: cnveg_nstate_params_type
+     real(r8) :: leafcn_co2_base  ! ppm CO2 for target leaf CN scaling
+     real(r8) :: leafcn_co2_slope  ! CO2 effects on target leaf CN scaling (unitless)
+  end type cnveg_nstate_params_type
   !
+  type(cnveg_nstate_params_type), public, protected :: params_inst  ! params_inst is populated in readParams
+
   type, public :: cnveg_nitrogenstate_type
 
-     real(r8), pointer :: grainn_patch             (:) ! (gN/m2) grain N (crop)
-     real(r8), pointer :: grainn_storage_patch     (:) ! (gN/m2) grain N storage (crop)
-     real(r8), pointer :: grainn_xfer_patch        (:) ! (gN/m2) grain N transfer (crop)
-     real(r8), pointer :: leafn_patch              (:) ! (gN/m2) leaf N 
-     real(r8), pointer :: leafn_storage_patch      (:) ! (gN/m2) leaf N storage
-     real(r8), pointer :: leafn_xfer_patch         (:) ! (gN/m2) leaf N transfer
-     real(r8), pointer :: leafn_storage_xfer_acc_patch (:) ! (gN/m2) Accmulated leaf N transfer
-     real(r8), pointer :: storage_ndemand_patch        (:) ! (gN/m2) N demand during the offset period 
-     real(r8), pointer :: frootn_patch             (:) ! (gN/m2) fine root N
-     real(r8), pointer :: frootn_storage_patch     (:) ! (gN/m2) fine root N storage
-     real(r8), pointer :: frootn_xfer_patch        (:) ! (gN/m2) fine root N transfer
-     real(r8), pointer :: livestemn_patch          (:) ! (gN/m2) live stem N
-     real(r8), pointer :: livestemn_storage_patch  (:) ! (gN/m2) live stem N storage
-     real(r8), pointer :: livestemn_xfer_patch     (:) ! (gN/m2) live stem N transfer
-     real(r8), pointer :: deadstemn_patch          (:) ! (gN/m2) dead stem N
-     real(r8), pointer :: deadstemn_storage_patch  (:) ! (gN/m2) dead stem N storage
-     real(r8), pointer :: deadstemn_xfer_patch     (:) ! (gN/m2) dead stem N transfer
-     real(r8), pointer :: livecrootn_patch         (:) ! (gN/m2) live coarse root N
-     real(r8), pointer :: livecrootn_storage_patch (:) ! (gN/m2) live coarse root N storage
-     real(r8), pointer :: livecrootn_xfer_patch    (:) ! (gN/m2) live coarse root N transfer
-     real(r8), pointer :: deadcrootn_patch         (:) ! (gN/m2) dead coarse root N
-     real(r8), pointer :: deadcrootn_storage_patch (:) ! (gN/m2) dead coarse root N storage
-     real(r8), pointer :: deadcrootn_xfer_patch    (:) ! (gN/m2) dead coarse root N transfer
-     real(r8), pointer :: retransn_patch           (:) ! (gN/m2) plant pool of retranslocated N
-     real(r8), pointer :: npool_patch              (:) ! (gN/m2) temporary plant N pool
-     real(r8), pointer :: ntrunc_patch             (:) ! (gN/m2) patch-level sink for N truncation
-     real(r8), pointer :: cropseedn_deficit_patch  (:) ! (gN/m2) pool for seeding new crop growth; this is a NEGATIVE term, indicating the amount of seed usage that needs to be repaid
-     real(r8), pointer :: seedn_grc                (:) ! (gN/m2) gridcell-level pool for seeding new pFTs via dynamic landcover
+     real(r8), pointer :: leafcn_t_evolving_patch             (:) ! (gC/gN) time evolving leafcn
+     real(r8), pointer :: reproductiven_patch               (:,:) ! (gN/m2) reproductive (e.g., grain) N (crop)
+     real(r8), pointer :: reproductiven_storage_patch       (:,:) ! (gN/m2) reproductive (e.g., grain) N storage (crop)
+     real(r8), pointer :: reproductiven_xfer_patch          (:,:) ! (gN/m2) reproductive (e.g., grain) N transfer (crop)
+     real(r8), pointer :: matrix_cap_repron_patch             (:) ! (gN/m2) Capacity of grain N
+     real(r8), pointer :: matrix_cap_repron_storage_patch     (:) ! (gN/m2) Capacity of grain N storage
+     real(r8), pointer :: matrix_cap_repron_xfer_patch        (:) ! (gN/m2) Capacity of grain N transfer
+     real(r8), pointer :: leafn_patch                         (:) ! (gN/m2) leaf N 
+     real(r8), pointer :: leafn_storage_patch                 (:) ! (gN/m2) leaf N storage
+     real(r8), pointer :: leafn_xfer_patch                    (:) ! (gN/m2) leaf N transfer
+     real(r8), pointer :: matrix_cap_leafn_patch              (:) ! (gN/m2) Capacity of leaf N 
+     real(r8), pointer :: matrix_cap_leafn_storage_patch      (:) ! (gN/m2) Capacity of leaf N storage
+     real(r8), pointer :: matrix_cap_leafn_xfer_patch         (:) ! (gN/m2) Capacity of leaf N transfer
+     real(r8), pointer :: leafn_storage_xfer_acc_patch        (:) ! (gN/m2) Accmulated leaf N transfer
+     real(r8), pointer :: storage_ndemand_patch               (:) ! (gN/m2) N demand during the offset period 
+     real(r8), pointer :: frootn_patch                        (:) ! (gN/m2) fine root N
+     real(r8), pointer :: frootn_storage_patch                (:) ! (gN/m2) fine root N storage
+     real(r8), pointer :: frootn_xfer_patch                   (:) ! (gN/m2) fine root N transfer
+     real(r8), pointer :: matrix_cap_frootn_patch             (:) ! (gN/m2) Capacity of fine root N
+     real(r8), pointer :: matrix_cap_frootn_storage_patch     (:) ! (gN/m2) Capacity of fine root N storage
+     real(r8), pointer :: matrix_cap_frootn_xfer_patch        (:) ! (gN/m2) Capacity of fine root N transfer
+     real(r8), pointer :: livestemn_patch                     (:) ! (gN/m2) live stem N
+     real(r8), pointer :: livestemn_storage_patch             (:) ! (gN/m2) live stem N storage
+     real(r8), pointer :: livestemn_xfer_patch                (:) ! (gN/m2) live stem N transfer
+     real(r8), pointer :: deadstemn_patch                     (:) ! (gN/m2) dead stem N
+     real(r8), pointer :: deadstemn_storage_patch             (:) ! (gN/m2) dead stem N storage
+     real(r8), pointer :: deadstemn_xfer_patch                (:) ! (gN/m2) dead stem N transfer
+     real(r8), pointer :: livecrootn_patch                    (:) ! (gN/m2) live coarse root N
+     real(r8), pointer :: livecrootn_storage_patch            (:) ! (gN/m2) live coarse root N storage
+     real(r8), pointer :: livecrootn_xfer_patch               (:) ! (gN/m2) live coarse root N transfer
+     real(r8), pointer :: deadcrootn_patch                    (:) ! (gN/m2) dead coarse root N
+     real(r8), pointer :: deadcrootn_storage_patch            (:) ! (gN/m2) dead coarse root N storage
+     real(r8), pointer :: deadcrootn_xfer_patch               (:) ! (gN/m2) dead coarse root N transfer
+     real(r8), pointer :: matrix_cap_livestemn_patch          (:) ! (gN/m2) Capacity of live stem N
+     real(r8), pointer :: matrix_cap_livestemn_storage_patch  (:) ! (gN/m2) Capacity of live stem N storage
+     real(r8), pointer :: matrix_cap_livestemn_xfer_patch     (:) ! (gN/m2) Capacity of live stem N transfer
+     real(r8), pointer :: matrix_cap_deadstemn_patch          (:) ! (gN/m2) Capacity of dead stem N
+     real(r8), pointer :: matrix_cap_deadstemn_storage_patch  (:) ! (gN/m2) Capacity of dead stem N storage
+     real(r8), pointer :: matrix_cap_deadstemn_xfer_patch     (:) ! (gN/m2) Capacity of dead stem N transfer
+     real(r8), pointer :: matrix_cap_livecrootn_patch         (:) ! (gN/m2) Capacity of live coarse root N
+     real(r8), pointer :: matrix_cap_livecrootn_storage_patch (:) ! (gN/m2) Capacity of live coarse root N storage
+     real(r8), pointer :: matrix_cap_livecrootn_xfer_patch    (:) ! (gN/m2) Capacity of live coarse root N transfer
+     real(r8), pointer :: matrix_cap_deadcrootn_patch         (:) ! (gN/m2) Capacity of dead coarse root N
+     real(r8), pointer :: matrix_cap_deadcrootn_storage_patch (:) ! (gN/m2) Capacity of dead coarse root N storage
+     real(r8), pointer :: matrix_cap_deadcrootn_xfer_patch    (:) ! (gN/m2) Capacity of dead coarse root N transfer
+     real(r8), pointer :: retransn_patch                      (:) ! (gN/m2) plant pool of retranslocated N
+     real(r8), pointer :: npool_patch                         (:) ! (gN/m2) temporary plant N pool
+     real(r8), pointer :: ntrunc_patch                        (:) ! (gN/m2) patch-level sink for N truncation
+     real(r8), pointer :: cropseedn_deficit_patch             (:) ! (gN/m2) pool for seeding new crop growth; this is a NEGATIVE term, indicating the amount of seed usage that needs to be repaid
+     real(r8), pointer :: seedn_grc                           (:) ! (gN/m2) gridcell-level pool for seeding new pFTs via dynamic landcover
+! Pool for initial step of year for matrix
+     real(r8), pointer :: leafn0_patch                        (:) ! (gN/m2) Initial value of leaf N for SASU
+     real(r8), pointer :: leafn0_storage_patch                (:) ! (gN/m2) Initial value of leaf N storage for SASU
+     real(r8), pointer :: leafn0_xfer_patch                   (:) ! (gN/m2) Initial value of leaf N transfer for SASU
+     real(r8), pointer :: frootn0_patch                       (:) ! (gN/m2) Initial value of fine root N for SASU
+     real(r8), pointer :: frootn0_storage_patch               (:) ! (gN/m2) Initial value of fine root N storage for SASU
+     real(r8), pointer :: frootn0_xfer_patch                  (:) ! (gN/m2) Initial value of fine root N transfer for SASU
+     real(r8), pointer :: livestemn0_patch                    (:) ! (gN/m2) Initial value of live stem N for SASU
+     real(r8), pointer :: livestemn0_storage_patch            (:) ! (gN/m2) Initial value of live stem N storage for SASU
+     real(r8), pointer :: livestemn0_xfer_patch               (:) ! (gN/m2) Initial value of live stem N transfer for SASU
+     real(r8), pointer :: deadstemn0_patch                    (:) ! (gN/m2) Initial value of dead stem N for SASU
+     real(r8), pointer :: deadstemn0_storage_patch            (:) ! (gN/m2) Initial value of dead stem N storage for SASU
+     real(r8), pointer :: deadstemn0_xfer_patch               (:) ! (gN/m2) Initial value of dead stem N transfer for SASU
+     real(r8), pointer :: livecrootn0_patch                   (:) ! (gN/m2) Initial value of live coarse root N for SASU
+     real(r8), pointer :: livecrootn0_storage_patch           (:) ! (gN/m2) Initial value of live coarse root N storage for SASU
+     real(r8), pointer :: livecrootn0_xfer_patch              (:) ! (gN/m2) Initial value of live coarse root N transfer for SASU
+     real(r8), pointer :: deadcrootn0_patch                   (:) ! (gN/m2) Initial value of dead coarse root N for SASU
+     real(r8), pointer :: deadcrootn0_storage_patch           (:) ! (gN/m2) Initial value of dead coarse root N storage for SASU
+     real(r8), pointer :: deadcrootn0_xfer_patch              (:) ! (gN/m2) Initial value of dead coarse root N transfer for SASU
+     real(r8), pointer :: retransn0_patch                     (:) ! (gN/m2) Initial value of dead coarse root N transfer for SASU
+     real(r8), pointer :: repron0_patch                       (:) ! (gN/m2) Initial value of grain N for SASU
+     real(r8), pointer :: repron0_storage_patch               (:) ! (gN/m2) Initial value of grain N storage for SASU
+     real(r8), pointer :: repron0_xfer_patch                  (:) ! (gN/m2) Initial value of grain N transfer for SASU
 
      ! summary (diagnostic) state variables, not involved in mass balance
-     real(r8), pointer :: dispvegn_patch           (:) ! (gN/m2) displayed veg nitrogen, excluding storage
-     real(r8), pointer :: storvegn_patch           (:) ! (gN/m2) stored vegetation nitrogen
-     real(r8), pointer :: totvegn_patch            (:) ! (gN/m2) total vegetation nitrogen
-     real(r8), pointer :: totvegn_col              (:) ! (gN/m2) total vegetation nitrogen (p2c)
-     real(r8), pointer :: totn_patch               (:) ! (gN/m2) total patch-level nitrogen
-     real(r8), pointer :: totn_p2c_col             (:) ! (gN/m2) totn_patch averaged to col
-     real(r8), pointer :: totn_col                 (:) ! (gN/m2) total column nitrogen, incl veg
-     real(r8), pointer :: totecosysn_col           (:) ! (gN/m2) total ecosystem nitrogen, incl veg  
+     real(r8), pointer :: dispvegn_patch                      (:) ! (gN/m2) displayed veg nitrogen, excluding storage
+     real(r8), pointer :: storvegn_patch                      (:) ! (gN/m2) stored vegetation nitrogen
+     real(r8), pointer :: totvegn_patch                       (:) ! (gN/m2) total vegetation nitrogen
+     real(r8), pointer :: totvegn_col                         (:) ! (gN/m2) total vegetation nitrogen (p2c)
+     real(r8), pointer :: totn_patch                          (:) ! (gN/m2) total patch-level nitrogen
+     real(r8), pointer :: totn_p2c_col                        (:) ! (gN/m2) totn_patch averaged to col
+     ! acc spinup for matrix solution
+     real(r8), pointer :: matrix_nalloc_leaf_acc_patch        (:) ! (gN/m2/year) Input N allocated to leaf during this year 
+     real(r8), pointer :: matrix_nalloc_leafst_acc_patch      (:) ! (gN/m2/year) Input N allocated to leaf storage during this year
+     real(r8), pointer :: matrix_nalloc_froot_acc_patch       (:) ! (gN/m2/year) Input N allocated to fine root during this year
+     real(r8), pointer :: matrix_nalloc_frootst_acc_patch     (:) ! (gN/m2/year) Input N allocated to fine root storage during this year
+     real(r8), pointer :: matrix_nalloc_livestem_acc_patch    (:) ! (gN/m2/year) Input N allocated to live stem during this year
+     real(r8), pointer :: matrix_nalloc_livestemst_acc_patch  (:) ! (gN/m2/year) Input N allocated to live stem storage during this year
+     real(r8), pointer :: matrix_nalloc_deadstem_acc_patch    (:) ! (gN/m2/year) Input N allocated to dead stem during this year 
+     real(r8), pointer :: matrix_nalloc_deadstemst_acc_patch  (:) ! (gN/m2/year) Input N allocated to dead stem storage during this year 
+     real(r8), pointer :: matrix_nalloc_livecroot_acc_patch   (:) ! (gN/m2/year) Input N allocated to live coarse root during this year 
+     real(r8), pointer :: matrix_nalloc_livecrootst_acc_patch (:) ! (gN/m2/year) Input N allocated to live coarse root storage during this year 
+     real(r8), pointer :: matrix_nalloc_deadcroot_acc_patch   (:) ! (gN/m2/year) Input N allocated to dead coarse root during this year 
+     real(r8), pointer :: matrix_nalloc_deadcrootst_acc_patch (:) ! (gN/m2/year) Input N allocated to dead coarse root storage during this year 
+     real(r8), pointer :: matrix_nalloc_grain_acc_patch       (:) ! (gN/m2/year) Input N allocated to grain during this year 
+     real(r8), pointer :: matrix_nalloc_grainst_acc_patch     (:) ! (gN/m2/year) Input N allocated to grain storage during this year 
+
+     real(r8), pointer :: matrix_ntransfer_leafst_to_leafxf_acc_patch           (:) ! (gN/m2/year) N transfer from leaf storage to leaf transfer pool during this year
+     real(r8), pointer :: matrix_ntransfer_leafxf_to_leaf_acc_patch             (:) ! (gN/m2/year) N transfer from leaf transfer to leaf pool during this year
+     real(r8), pointer :: matrix_ntransfer_frootst_to_frootxf_acc_patch         (:) ! (gN/m2/year) N transfer from fine root storage to fine root transfer pool during this year
+     real(r8), pointer :: matrix_ntransfer_frootxf_to_froot_acc_patch           (:) ! (gN/m2/year) N transfer from fine root transfer to fine root pool during this year
+     real(r8), pointer :: matrix_ntransfer_livestemst_to_livestemxf_acc_patch   (:) ! (gN/m2/year) N transfer from live stem storage to live stem transfer pool during this year
+     real(r8), pointer :: matrix_ntransfer_livestemxf_to_livestem_acc_patch     (:) ! (gN/m2/year) N transfer from live stem transfer to live stem pool during this year
+     real(r8), pointer :: matrix_ntransfer_deadstemst_to_deadstemxf_acc_patch   (:) ! (gN/m2/year) N transfer from dead stem storage to dead stem transfer pool during this year
+     real(r8), pointer :: matrix_ntransfer_deadstemxf_to_deadstem_acc_patch     (:) ! (gN/m2/year) N transfer from dead stem transfer to dead stem pool during this year
+     real(r8), pointer :: matrix_ntransfer_livecrootst_to_livecrootxf_acc_patch (:) ! (gN/m2/year) N transfer from live coarse root storage to live coarse root transfer pool during this year
+     real(r8), pointer :: matrix_ntransfer_livecrootxf_to_livecroot_acc_patch   (:) ! (gN/m2/year) N transfer from live coarse root transfer to live coarse root pool during this year
+     real(r8), pointer :: matrix_ntransfer_deadcrootst_to_deadcrootxf_acc_patch (:) ! (gN/m2/year) N transfer from dead coarse root storage to dead coarse root transfer pool during this year
+     real(r8), pointer :: matrix_ntransfer_deadcrootxf_to_deadcroot_acc_patch   (:) ! (gN/m2/year) N transfer from dead coarse root transfer to dead coarse root pool during this year
+     real(r8), pointer :: matrix_ntransfer_grainst_to_grainxf_acc_patch         (:) ! (gN/m2/year) N transfer from grain storage to grain transfer pool during this year
+     real(r8), pointer :: matrix_ntransfer_grainxf_to_grain_acc_patch           (:) ! (gN/m2/year) N transfer from grain transfer to grain pool during this year
+     real(r8), pointer :: matrix_ntransfer_livestem_to_deadstem_acc_patch       (:) ! (gN/m2/year) N transfer from live stem to dead stem pool during this year
+     real(r8), pointer :: matrix_ntransfer_livecroot_to_deadcroot_acc_patch     (:) ! (gN/m2/year) N transfer from live coarse root to dead coarse root pool during this year
+
+     real(r8), pointer :: matrix_ntransfer_retransn_to_leaf_acc_patch           (:) ! (gN/m2/year) N transfer from retranslocation to leaf pool during this year 
+     real(r8), pointer :: matrix_ntransfer_retransn_to_leafst_acc_patch         (:) ! (gN/m2/year) N transfer from retranslocation to leaf storage pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_froot_acc_patch          (:) ! (gN/m2/year) N transfer from retranslocation to fine root  pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_frootst_acc_patch        (:) ! (gN/m2/year) N transfer from retranslocation to fine root storage pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_livestem_acc_patch       (:) ! (gN/m2/year) N transfer from retranslocation to live stem pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_livestemst_acc_patch     (:) ! (gN/m2/year) N transfer from retranslocation to live stem storage pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_deadstem_acc_patch       (:) ! (gN/m2/year) N transfer from retranslocation to dead stem pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_deadstemst_acc_patch     (:) ! (gN/m2/year) N transfer from retranslocation to dead stem storage pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_livecroot_acc_patch      (:) ! (gN/m2/year) N transfer from retranslocation to live coarse root pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_livecrootst_acc_patch    (:) ! (gN/m2/year) N transfer from retranslocation to live coarse root storage pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_deadcroot_acc_patch      (:) ! (gN/m2/year) N transfer from retranslocation to dead coarse root pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_deadcrootst_acc_patch    (:) ! (gN/m2/year) N transfer from retranslocation to dead coarse root storage pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_grain_acc_patch          (:) ! (gN/m2/year) N transfer from retranslocation to grain pool during this year
+     real(r8), pointer :: matrix_ntransfer_retransn_to_grainst_acc_patch        (:) ! (gN/m2/year) N transfer from retranslocation to grain storage pool during this year 
+
+     real(r8), pointer :: matrix_ntransfer_leaf_to_retransn_acc_patch           (:) ! (gN/m2/year) N transfer from leaf to retranslocation pool during this year 
+     real(r8), pointer :: matrix_ntransfer_froot_to_retransn_acc_patch          (:) ! (gN/m2/year) N transfer from fine root to retranslocation pool during this year
+     real(r8), pointer :: matrix_ntransfer_livestem_to_retransn_acc_patch       (:) ! (gN/m2/year) N transfer from live stem to retranslocation pool during this year
+     real(r8), pointer :: matrix_ntransfer_livecroot_to_retransn_acc_patch      (:) ! (gN/m2/year) N transfer from live coarse root to retranslocation pool during this year  
+
+     real(r8), pointer :: matrix_nturnover_leaf_acc_patch                       (:) ! (gN/m2/year) N turnover from leaf 
+     real(r8), pointer :: matrix_nturnover_leafst_acc_patch                     (:) ! (gN/m2/year) N turnover from leaf storage
+     real(r8), pointer :: matrix_nturnover_leafxf_acc_patch                     (:) ! (gN/m2/year) N turnover from leaf transfer 
+     real(r8), pointer :: matrix_nturnover_froot_acc_patch                      (:) ! (gN/m2/year) N turnover from root 
+     real(r8), pointer :: matrix_nturnover_frootst_acc_patch                    (:) ! (gN/m2/year) N turnover from root storage
+     real(r8), pointer :: matrix_nturnover_frootxf_acc_patch                    (:) ! (gN/m2/year) N turnover from root transfer
+     real(r8), pointer :: matrix_nturnover_livestem_acc_patch                   (:) ! (gN/m2/year) N turnover from live stem
+     real(r8), pointer :: matrix_nturnover_livestemst_acc_patch                 (:) ! (gN/m2/year) N turnover from live stem storage
+     real(r8), pointer :: matrix_nturnover_livestemxf_acc_patch                 (:) ! (gN/m2/year) N turnover from live stem transfer
+     real(r8), pointer :: matrix_nturnover_deadstem_acc_patch                   (:) ! (gN/m2/year) N turnover from dead stem
+     real(r8), pointer :: matrix_nturnover_deadstemst_acc_patch                 (:) ! (gN/m2/year) N turnover from dead stem storage
+     real(r8), pointer :: matrix_nturnover_deadstemxf_acc_patch                 (:) ! (gN/m2/year) N turnover from dead stem transfer
+     real(r8), pointer :: matrix_nturnover_livecroot_acc_patch                  (:) ! (gN/m2/year) N turnover from live coarse root
+     real(r8), pointer :: matrix_nturnover_livecrootst_acc_patch                (:) ! (gN/m2/year) N turnover from live coarse root storage
+     real(r8), pointer :: matrix_nturnover_livecrootxf_acc_patch                (:) ! (gN/m2/year) N turnover from live coarse root transfer
+     real(r8), pointer :: matrix_nturnover_deadcroot_acc_patch                  (:) ! (gN/m2/year) N turnover from dead coarse root
+     real(r8), pointer :: matrix_nturnover_deadcrootst_acc_patch                (:) ! (gN/m2/year) N turnover from dead coarse root storage
+     real(r8), pointer :: matrix_nturnover_deadcrootxf_acc_patch                (:) ! (gN/m2/year) N turnover from dead coarse root transfer
+     real(r8), pointer :: matrix_nturnover_grain_acc_patch                      (:) ! (gN/m2/year) N turnover from grain 
+     real(r8), pointer :: matrix_nturnover_grainst_acc_patch                    (:) ! (gN/m2/year) N turnover from grain storage 
+     real(r8), pointer :: matrix_nturnover_grainxf_acc_patch                    (:) ! (gN/m2/year) N turnover from grain transfer 
+     real(r8), pointer :: matrix_nturnover_retransn_acc_patch                   (:) ! (gN/m2/year) N turnover from retranslocation transfer
+
+     real(r8), pointer :: grainn_SASUsave_patch               (:) ! (gC/m2) grain C (crop model)
+     real(r8), pointer :: grainn_storage_SASUsave_patch       (:) ! (gC/m2) grain C storage (crop model)
+     real(r8), pointer :: leafn_SASUsave_patch                (:) ! (gC/m2) leaf C
+     real(r8), pointer :: leafn_storage_SASUsave_patch        (:) ! (gC/m2) leaf C storage
+     real(r8), pointer :: leafn_xfer_SASUsave_patch           (:) ! (gC/m2) leaf C transfer
+     real(r8), pointer :: frootn_SASUsave_patch               (:) ! (gC/m2) fine root C
+     real(r8), pointer :: frootn_storage_SASUsave_patch       (:) ! (gC/m2) fine root C storage
+     real(r8), pointer :: frootn_xfer_SASUsave_patch          (:) ! (gC/m2) fine root C transfer
+     real(r8), pointer :: livestemn_SASUsave_patch            (:) ! (gC/m2) live stem C
+     real(r8), pointer :: livestemn_storage_SASUsave_patch    (:) ! (gC/m2) live stem C storage
+     real(r8), pointer :: livestemn_xfer_SASUsave_patch       (:) ! (gC/m2) live stem C transfer
+     real(r8), pointer :: deadstemn_SASUsave_patch            (:) ! (gC/m2) dead stem C
+     real(r8), pointer :: deadstemn_storage_SASUsave_patch    (:) ! (gC/m2) dead stem C storage
+     real(r8), pointer :: deadstemn_xfer_SASUsave_patch       (:) ! (gC/m2) dead stem C transfer
+     real(r8), pointer :: livecrootn_SASUsave_patch           (:) ! (gC/m2) live coarse root C
+     real(r8), pointer :: livecrootn_storage_SASUsave_patch   (:) ! (gC/m2) live coarse root C storage
+     real(r8), pointer :: livecrootn_xfer_SASUsave_patch      (:) ! (gC/m2) live coarse root C transfer
+     real(r8), pointer :: deadcrootn_SASUsave_patch           (:) ! (gC/m2) dead coarse root C
+     real(r8), pointer :: deadcrootn_storage_SASUsave_patch   (:) ! (gC/m2) dead coarse root C storage
+     real(r8), pointer :: deadcrootn_xfer_SASUsave_patch      (:) ! (gC/m2) dead coarse root C transfer
 
    contains
 
@@ -84,6 +226,8 @@ module CNVegNitrogenStateType
      procedure , private :: InitAllocate 
      procedure , private :: InitHistory  
      procedure , private :: InitCold     
+     procedure , private :: ReadParams
+     procedure , public  :: time_evolv_leafcn  ! updates time-evolving leafcn
 
   end type cnveg_nitrogenstate_type
   !------------------------------------------------------------------------
@@ -95,78 +239,238 @@ module CNVegNitrogenStateType
 contains
 
   !------------------------------------------------------------------------
-  subroutine Init(this, bounds,                           &
-       leafc_patch, leafc_storage_patch, frootc_patch, frootc_storage_patch, deadstemc_patch)
+  subroutine Init(this, bounds,  &
+       leafc_patch, leafc_storage_patch, frootc_patch, frootc_storage_patch, &
+       deadstemc_patch, alloc_full_veg, params_ncid)
 
     class(cnveg_nitrogenstate_type)   :: this
     type(bounds_type) , intent(in)    :: bounds  
-    real(r8)          , intent(in)    :: leafc_patch          (bounds%begp:)
-    real(r8)          , intent(in)    :: leafc_storage_patch  (bounds%begp:)
-    real(r8)          , intent(in)    :: frootc_patch         (bounds%begp:)     
-    real(r8)          , intent(in)    :: frootc_storage_patch (bounds%begp:)     
-    real(r8)          , intent(in)    :: deadstemc_patch      (bounds%begp:)
-
-    call this%InitAllocate (bounds )
-    call this%InitHistory (bounds)
-    call this%InitCold ( bounds, &
-         leafc_patch, leafc_storage_patch, frootc_patch, frootc_storage_patch, deadstemc_patch)
-
+    type(file_desc_t) , intent(inout) :: params_ncid  ! pio netCDF file id
+    real(r8)          , intent(in)    :: leafc_patch         (:) !(begp:)
+    real(r8)          , intent(in)    :: leafc_storage_patch (:) !(begp:)
+    real(r8)          , intent(in)    :: frootc_patch        (:) !(begp:)     
+    real(r8)          , intent(in)    :: frootc_storage_patch(:) !(begp:)     
+    real(r8)          , intent(in)    :: deadstemc_patch     (:) !(begp:)
+    logical           , intent(in)    :: alloc_full_veg
+    
+    call this%InitAllocate (bounds, alloc_full_veg)
+    if(alloc_full_veg) then
+       call this%InitHistory (bounds)
+       call this%InitCold ( bounds, &
+            leafc_patch, leafc_storage_patch, frootc_patch, frootc_storage_patch, deadstemc_patch)
+    end if
+    call this%ReadParams( params_ncid )
   end subroutine Init
 
   !------------------------------------------------------------------------
-  subroutine InitAllocate(this, bounds)
+  subroutine InitAllocate(this, bounds, alloc_full_veg)
     !
     ! !ARGUMENTS:
     class (cnveg_nitrogenstate_type) :: this
-    type(bounds_type) , intent(in) :: bounds  
+    type(bounds_type) , intent(in) :: bounds
+    logical,intent(in)             :: alloc_full_veg
     !
     ! !LOCAL VARIABLES:
     integer           :: begp,endp
     integer           :: begc,endc
     integer           :: begg,endg
     !------------------------------------------------------------------------
+    if(alloc_full_veg) then
+       begp = bounds%begp; endp = bounds%endp
+       begc = bounds%begc; endc = bounds%endc
+       begg = bounds%begg; endg = bounds%endg
+    else
+       begp = 0; endp = 0
+       begc = 0; endc = 0
+       begg = 0; endg = 0
+    end if
+       
+    allocate(this%reproductiven_patch             (begp:endp, nrepr)) ; this%reproductiven_patch               (:,:) = nan
+    allocate(this%reproductiven_storage_patch     (begp:endp, nrepr)) ; this%reproductiven_storage_patch       (:,:) = nan
+    allocate(this%reproductiven_xfer_patch        (begp:endp, nrepr)) ; this%reproductiven_xfer_patch          (:,:) = nan
+    if(use_matrixcn)then
+       allocate(this%matrix_cap_repron_patch             (begp:endp)) ; this%matrix_cap_repron_patch             (:) = nan
+       allocate(this%matrix_cap_repron_storage_patch     (begp:endp)) ; this%matrix_cap_repron_storage_patch     (:) = nan     
+       allocate(this%matrix_cap_repron_xfer_patch        (begp:endp)) ; this%matrix_cap_repron_xfer_patch        (:) = nan     
+    end if
+    allocate(this%leafn_patch                            (begp:endp)) ; this%leafn_patch                         (:) = nan
+    allocate(this%leafn_storage_patch                    (begp:endp)) ; this%leafn_storage_patch                 (:) = nan     
+    allocate(this%leafn_xfer_patch                       (begp:endp)) ; this%leafn_xfer_patch                    (:) = nan     
+    if(use_matrixcn)then
+       allocate(this%matrix_cap_leafn_patch              (begp:endp)) ; this%matrix_cap_leafn_patch              (:) = nan
+       allocate(this%matrix_cap_leafn_storage_patch      (begp:endp)) ; this%matrix_cap_leafn_storage_patch      (:) = nan     
+       allocate(this%matrix_cap_leafn_xfer_patch         (begp:endp)) ; this%matrix_cap_leafn_xfer_patch         (:) = nan     
+    end if
+    allocate(this%leafn_storage_xfer_acc_patch           (begp:endp)) ; this%leafn_storage_xfer_acc_patch        (:) = nan
+    allocate(this%storage_ndemand_patch                  (begp:endp)) ; this%storage_ndemand_patch               (:) = nan
+    allocate(this%frootn_patch                           (begp:endp)) ; this%frootn_patch                        (:) = nan
+    allocate(this%frootn_storage_patch                   (begp:endp)) ; this%frootn_storage_patch                (:) = nan     
+    allocate(this%frootn_xfer_patch                      (begp:endp)) ; this%frootn_xfer_patch                   (:) = nan     
+    if(use_matrixcn)then
+       allocate(this%matrix_cap_frootn_patch             (begp:endp)) ; this%matrix_cap_frootn_patch             (:) = nan
+       allocate(this%matrix_cap_frootn_storage_patch     (begp:endp)) ; this%matrix_cap_frootn_storage_patch     (:) = nan     
+       allocate(this%matrix_cap_frootn_xfer_patch        (begp:endp)) ; this%matrix_cap_frootn_xfer_patch        (:) = nan     
+    end if
+    allocate(this%livestemn_patch                        (begp:endp)) ; this%livestemn_patch                     (:) = nan
+    allocate(this%livestemn_storage_patch                (begp:endp)) ; this%livestemn_storage_patch             (:) = nan
+    allocate(this%livestemn_xfer_patch                   (begp:endp)) ; this%livestemn_xfer_patch                (:) = nan
+    allocate(this%deadstemn_patch                        (begp:endp)) ; this%deadstemn_patch                     (:) = nan
+    allocate(this%deadstemn_storage_patch                (begp:endp)) ; this%deadstemn_storage_patch             (:) = nan
+    allocate(this%deadstemn_xfer_patch                   (begp:endp)) ; this%deadstemn_xfer_patch                (:) = nan
+    allocate(this%livecrootn_patch                       (begp:endp)) ; this%livecrootn_patch                    (:) = nan
+    allocate(this%livecrootn_storage_patch               (begp:endp)) ; this%livecrootn_storage_patch            (:) = nan
+    allocate(this%livecrootn_xfer_patch                  (begp:endp)) ; this%livecrootn_xfer_patch               (:) = nan
+    allocate(this%deadcrootn_patch                       (begp:endp)) ; this%deadcrootn_patch                    (:) = nan
+    allocate(this%deadcrootn_storage_patch               (begp:endp)) ; this%deadcrootn_storage_patch            (:) = nan
+    allocate(this%deadcrootn_xfer_patch                  (begp:endp)) ; this%deadcrootn_xfer_patch               (:) = nan
+    if(use_matrixcn)then
+       allocate(this%matrix_cap_livestemn_patch          (begp:endp)) ; this%matrix_cap_livestemn_patch          (:) = nan
+       allocate(this%matrix_cap_livestemn_storage_patch  (begp:endp)) ; this%matrix_cap_livestemn_storage_patch  (:) = nan
+       allocate(this%matrix_cap_livestemn_xfer_patch     (begp:endp)) ; this%matrix_cap_livestemn_xfer_patch     (:) = nan
+       allocate(this%matrix_cap_deadstemn_patch          (begp:endp)) ; this%matrix_cap_deadstemn_patch          (:) = nan
+       allocate(this%matrix_cap_deadstemn_storage_patch  (begp:endp)) ; this%matrix_cap_deadstemn_storage_patch  (:) = nan
+       allocate(this%matrix_cap_deadstemn_xfer_patch     (begp:endp)) ; this%matrix_cap_deadstemn_xfer_patch     (:) = nan
+       allocate(this%matrix_cap_livecrootn_patch         (begp:endp)) ; this%matrix_cap_livecrootn_patch         (:) = nan
+       allocate(this%matrix_cap_livecrootn_storage_patch (begp:endp)) ; this%matrix_cap_livecrootn_storage_patch (:) = nan
+       allocate(this%matrix_cap_livecrootn_xfer_patch    (begp:endp)) ; this%matrix_cap_livecrootn_xfer_patch    (:) = nan
+       allocate(this%matrix_cap_deadcrootn_patch         (begp:endp)) ; this%matrix_cap_deadcrootn_patch         (:) = nan
+       allocate(this%matrix_cap_deadcrootn_storage_patch (begp:endp)) ; this%matrix_cap_deadcrootn_storage_patch (:) = nan
+       allocate(this%matrix_cap_deadcrootn_xfer_patch    (begp:endp)) ; this%matrix_cap_deadcrootn_xfer_patch    (:) = nan
+    end if
+    allocate(this%retransn_patch                         (begp:endp)) ; this%retransn_patch                      (:) = nan
+    allocate(this%npool_patch                            (begp:endp)) ; this%npool_patch                         (:) = nan
+    allocate(this%ntrunc_patch                           (begp:endp)) ; this%ntrunc_patch                        (:) = nan
+    allocate(this%dispvegn_patch                         (begp:endp)) ; this%dispvegn_patch                      (:) = nan
+    allocate(this%storvegn_patch                         (begp:endp)) ; this%storvegn_patch                      (:) = nan
+    allocate(this%totvegn_patch                          (begp:endp)) ; this%totvegn_patch                       (:) = nan
+    allocate(this%totn_patch                             (begp:endp)) ; this%totn_patch                          (:) = nan
 
-    begp = bounds%begp; endp = bounds%endp
-    begc = bounds%begc; endc = bounds%endc
-    begg = bounds%begg; endg = bounds%endg
+    allocate(this%cropseedn_deficit_patch                (begp:endp)) ; this%cropseedn_deficit_patch             (:) = nan
+    allocate(this%seedn_grc                              (begg:endg)) ; this%seedn_grc                           (:) = nan
+    allocate(this%totvegn_col                            (begc:endc)) ; this%totvegn_col                         (:) = nan
+    allocate(this%totn_p2c_col                           (begc:endc)) ; this%totn_p2c_col                        (:) = nan
 
-    allocate(this%grainn_patch             (begp:endp)) ; this%grainn_patch             (:) = nan     
-    allocate(this%grainn_storage_patch     (begp:endp)) ; this%grainn_storage_patch     (:) = nan
-    allocate(this%grainn_xfer_patch        (begp:endp)) ; this%grainn_xfer_patch        (:) = nan     
-    allocate(this%leafn_patch              (begp:endp)) ; this%leafn_patch              (:) = nan
-    allocate(this%leafn_storage_patch      (begp:endp)) ; this%leafn_storage_patch      (:) = nan     
-    allocate(this%leafn_xfer_patch         (begp:endp)) ; this%leafn_xfer_patch         (:) = nan     
-    allocate(this%leafn_storage_xfer_acc_patch  (begp:endp)) ; this%leafn_storage_xfer_acc_patch         (:) = nan
-    allocate(this%storage_ndemand_patch    (begp:endp)) ; this%storage_ndemand_patch    (:) = nan
-    allocate(this%frootn_patch             (begp:endp)) ; this%frootn_patch             (:) = nan
-    allocate(this%frootn_storage_patch     (begp:endp)) ; this%frootn_storage_patch     (:) = nan     
-    allocate(this%frootn_xfer_patch        (begp:endp)) ; this%frootn_xfer_patch        (:) = nan     
-    allocate(this%livestemn_patch          (begp:endp)) ; this%livestemn_patch          (:) = nan
-    allocate(this%livestemn_storage_patch  (begp:endp)) ; this%livestemn_storage_patch  (:) = nan
-    allocate(this%livestemn_xfer_patch     (begp:endp)) ; this%livestemn_xfer_patch     (:) = nan
-    allocate(this%deadstemn_patch          (begp:endp)) ; this%deadstemn_patch          (:) = nan
-    allocate(this%deadstemn_storage_patch  (begp:endp)) ; this%deadstemn_storage_patch  (:) = nan
-    allocate(this%deadstemn_xfer_patch     (begp:endp)) ; this%deadstemn_xfer_patch     (:) = nan
-    allocate(this%livecrootn_patch         (begp:endp)) ; this%livecrootn_patch         (:) = nan
-    allocate(this%livecrootn_storage_patch (begp:endp)) ; this%livecrootn_storage_patch (:) = nan
-    allocate(this%livecrootn_xfer_patch    (begp:endp)) ; this%livecrootn_xfer_patch    (:) = nan
-    allocate(this%deadcrootn_patch         (begp:endp)) ; this%deadcrootn_patch         (:) = nan
-    allocate(this%deadcrootn_storage_patch (begp:endp)) ; this%deadcrootn_storage_patch (:) = nan
-    allocate(this%deadcrootn_xfer_patch    (begp:endp)) ; this%deadcrootn_xfer_patch    (:) = nan
-    allocate(this%retransn_patch           (begp:endp)) ; this%retransn_patch           (:) = nan
-    allocate(this%npool_patch              (begp:endp)) ; this%npool_patch              (:) = nan
-    allocate(this%ntrunc_patch             (begp:endp)) ; this%ntrunc_patch             (:) = nan
-    allocate(this%dispvegn_patch           (begp:endp)) ; this%dispvegn_patch           (:) = nan
-    allocate(this%storvegn_patch           (begp:endp)) ; this%storvegn_patch           (:) = nan
-    allocate(this%totvegn_patch            (begp:endp)) ; this%totvegn_patch            (:) = nan
-    allocate(this%totn_patch               (begp:endp)) ; this%totn_patch               (:) = nan
+    allocate(this%leafcn_t_evolving_patch                (begp:endp)) ; this%leafcn_t_evolving_patch             (:) = nan
+    if(use_matrixcn)then
+       allocate(this%leafn0_patch                        (begp:endp)) ; this%leafn0_patch                        (:) = nan
+       allocate(this%leafn0_storage_patch                (begp:endp)) ; this%leafn0_storage_patch                (:) = nan     
+       allocate(this%leafn0_xfer_patch                   (begp:endp)) ; this%leafn0_xfer_patch                   (:) = nan     
+       allocate(this%frootn0_patch                       (begp:endp)) ; this%frootn0_patch                       (:) = nan
+       allocate(this%frootn0_storage_patch               (begp:endp)) ; this%frootn0_storage_patch               (:) = nan     
+       allocate(this%frootn0_xfer_patch                  (begp:endp)) ; this%frootn0_xfer_patch                  (:) = nan     
+       allocate(this%livestemn0_patch                    (begp:endp)) ; this%livestemn0_patch                    (:) = nan
+       allocate(this%livestemn0_storage_patch            (begp:endp)) ; this%livestemn0_storage_patch            (:) = nan
+       allocate(this%livestemn0_xfer_patch               (begp:endp)) ; this%livestemn0_xfer_patch               (:) = nan
+       allocate(this%deadstemn0_patch                    (begp:endp)) ; this%deadstemn0_patch                    (:) = nan
+       allocate(this%deadstemn0_storage_patch            (begp:endp)) ; this%deadstemn0_storage_patch            (:) = nan
+       allocate(this%deadstemn0_xfer_patch               (begp:endp)) ; this%deadstemn0_xfer_patch               (:) = nan
+       allocate(this%livecrootn0_patch                   (begp:endp)) ; this%livecrootn0_patch                   (:) = nan
+       allocate(this%livecrootn0_storage_patch           (begp:endp)) ; this%livecrootn0_storage_patch           (:) = nan
+       allocate(this%livecrootn0_xfer_patch              (begp:endp)) ; this%livecrootn0_xfer_patch              (:) = nan
+       allocate(this%deadcrootn0_patch                   (begp:endp)) ; this%deadcrootn0_patch                   (:) = nan
+       allocate(this%deadcrootn0_storage_patch           (begp:endp)) ; this%deadcrootn0_storage_patch           (:) = nan
+       allocate(this%deadcrootn0_xfer_patch              (begp:endp)) ; this%deadcrootn0_xfer_patch              (:) = nan
+       allocate(this%repron0_patch                       (begp:endp)) ; this%repron0_patch                       (:) = nan
+       allocate(this%repron0_storage_patch               (begp:endp)) ; this%repron0_storage_patch               (:) = nan     
+       allocate(this%repron0_xfer_patch                  (begp:endp)) ; this%repron0_xfer_patch                  (:) = nan     
+       allocate(this%retransn0_patch                     (begp:endp)) ; this%retransn0_patch                     (:) = nan
 
-    allocate(this%cropseedn_deficit_patch  (begp:endp)) ; this%cropseedn_deficit_patch  (:) = nan
-    allocate(this%seedn_grc                (begg:endg)) ; this%seedn_grc                (:) = nan
-    allocate(this%totvegn_col              (begc:endc)) ; this%totvegn_col              (:) = nan
-    allocate(this%totn_p2c_col             (begc:endc)) ; this%totn_p2c_col             (:) = nan
-    allocate(this%totn_col                 (begc:endc)) ; this%totn_col                 (:) = nan
-    allocate(this%totecosysn_col           (begc:endc)) ; this%totecosysn_col           (:) = nan
+       allocate(this%leafn_SASUsave_patch                (begp:endp)) ; this%leafn_SASUsave_patch               (:) = nan
+       allocate(this%leafn_storage_SASUsave_patch        (begp:endp)) ; this%leafn_storage_SASUsave_patch       (:) = nan
+       allocate(this%leafn_xfer_SASUsave_patch           (begp:endp)) ; this%leafn_xfer_SASUsave_patch          (:) = nan
+       allocate(this%frootn_SASUsave_patch               (begp:endp)) ; this%frootn_SASUsave_patch              (:) = nan
+       allocate(this%frootn_storage_SASUsave_patch       (begp:endp)) ; this%frootn_storage_SASUsave_patch      (:) = nan
+       allocate(this%frootn_xfer_SASUsave_patch          (begp:endp)) ; this%frootn_xfer_SASUsave_patch         (:) = nan
+       allocate(this%livestemn_SASUsave_patch            (begp:endp)) ; this%livestemn_SASUsave_patch           (:) = nan
+       allocate(this%livestemn_storage_SASUsave_patch    (begp:endp)) ; this%livestemn_storage_SASUsave_patch   (:) = nan
+       allocate(this%livestemn_xfer_SASUsave_patch       (begp:endp)) ; this%livestemn_xfer_SASUsave_patch      (:) = nan
+       allocate(this%deadstemn_SASUsave_patch            (begp:endp)) ; this%deadstemn_SASUsave_patch           (:) = nan
+       allocate(this%deadstemn_storage_SASUsave_patch    (begp:endp)) ; this%deadstemn_storage_SASUsave_patch   (:) = nan
+       allocate(this%deadstemn_xfer_SASUsave_patch       (begp:endp)) ; this%deadstemn_xfer_SASUsave_patch      (:) = nan
+       allocate(this%livecrootn_SASUsave_patch           (begp:endp)) ; this%livecrootn_SASUsave_patch          (:) = nan
+       allocate(this%livecrootn_storage_SASUsave_patch   (begp:endp)) ; this%livecrootn_storage_SASUsave_patch  (:) = nan
+       allocate(this%livecrootn_xfer_SASUsave_patch      (begp:endp)) ; this%livecrootn_xfer_SASUsave_patch     (:) = nan
+       allocate(this%deadcrootn_SASUsave_patch           (begp:endp)) ; this%deadcrootn_SASUsave_patch          (:) = nan
+       allocate(this%deadcrootn_storage_SASUsave_patch   (begp:endp)) ; this%deadcrootn_storage_SASUsave_patch  (:) = nan
+       allocate(this%deadcrootn_xfer_SASUsave_patch      (begp:endp)) ; this%deadcrootn_xfer_SASUsave_patch     (:) = nan
+       allocate(this%grainn_SASUsave_patch               (begp:endp)) ; this%grainn_SASUsave_patch              (:) = nan
+       allocate(this%grainn_storage_SASUsave_patch       (begp:endp)) ; this%grainn_storage_SASUsave_patch      (:) = nan
+
+       allocate(this%matrix_nalloc_leaf_acc_patch        (begp:endp)) ; this%matrix_nalloc_leaf_acc_patch        (:) = nan 
+       allocate(this%matrix_nalloc_leafst_acc_patch      (begp:endp)) ; this%matrix_nalloc_leafst_acc_patch      (:) = nan
+       allocate(this%matrix_nalloc_froot_acc_patch       (begp:endp)) ; this%matrix_nalloc_froot_acc_patch       (:) = nan
+       allocate(this%matrix_nalloc_frootst_acc_patch     (begp:endp)) ; this%matrix_nalloc_frootst_acc_patch     (:) = nan
+       allocate(this%matrix_nalloc_livestem_acc_patch    (begp:endp)) ; this%matrix_nalloc_livestem_acc_patch    (:) = nan
+       allocate(this%matrix_nalloc_livestemst_acc_patch  (begp:endp)) ; this%matrix_nalloc_livestemst_acc_patch  (:) = nan
+       allocate(this%matrix_nalloc_deadstem_acc_patch    (begp:endp)) ; this%matrix_nalloc_deadstem_acc_patch    (:) = nan
+       allocate(this%matrix_nalloc_deadstemst_acc_patch  (begp:endp)) ; this%matrix_nalloc_deadstemst_acc_patch  (:) = nan
+       allocate(this%matrix_nalloc_livecroot_acc_patch   (begp:endp)) ; this%matrix_nalloc_livecroot_acc_patch   (:) = nan
+       allocate(this%matrix_nalloc_livecrootst_acc_patch (begp:endp)) ; this%matrix_nalloc_livecrootst_acc_patch (:) = nan
+       allocate(this%matrix_nalloc_deadcroot_acc_patch   (begp:endp)) ; this%matrix_nalloc_deadcroot_acc_patch   (:) = nan
+       allocate(this%matrix_nalloc_deadcrootst_acc_patch (begp:endp)) ; this%matrix_nalloc_deadcrootst_acc_patch (:) = nan
+       allocate(this%matrix_nalloc_grain_acc_patch       (begp:endp)) ; this%matrix_nalloc_grain_acc_patch       (:) = nan
+       allocate(this%matrix_nalloc_grainst_acc_patch     (begp:endp)) ; this%matrix_nalloc_grainst_acc_patch     (:) = nan
+
+       allocate(this%matrix_ntransfer_leafst_to_leafxf_acc_patch           (begp:endp)) ; this%matrix_ntransfer_leafst_to_leafxf_acc_patch           (:) = nan 
+       allocate(this%matrix_ntransfer_leafxf_to_leaf_acc_patch             (begp:endp)) ; this%matrix_ntransfer_leafxf_to_leaf_acc_patch             (:) = nan 
+       allocate(this%matrix_ntransfer_frootst_to_frootxf_acc_patch         (begp:endp)) ; this%matrix_ntransfer_frootst_to_frootxf_acc_patch         (:) = nan 
+       allocate(this%matrix_ntransfer_frootxf_to_froot_acc_patch           (begp:endp)) ; this%matrix_ntransfer_frootxf_to_froot_acc_patch           (:) = nan 
+       allocate(this%matrix_ntransfer_livestemst_to_livestemxf_acc_patch   (begp:endp)) ; this%matrix_ntransfer_livestemst_to_livestemxf_acc_patch   (:) = nan 
+       allocate(this%matrix_ntransfer_livestemxf_to_livestem_acc_patch     (begp:endp)) ; this%matrix_ntransfer_livestemxf_to_livestem_acc_patch     (:) = nan 
+       allocate(this%matrix_ntransfer_deadstemst_to_deadstemxf_acc_patch   (begp:endp)) ; this%matrix_ntransfer_deadstemst_to_deadstemxf_acc_patch   (:) = nan 
+       allocate(this%matrix_ntransfer_deadstemxf_to_deadstem_acc_patch     (begp:endp)) ; this%matrix_ntransfer_deadstemxf_to_deadstem_acc_patch     (:) = nan 
+       allocate(this%matrix_ntransfer_livecrootst_to_livecrootxf_acc_patch (begp:endp)) ; this%matrix_ntransfer_livecrootst_to_livecrootxf_acc_patch (:) = nan 
+       allocate(this%matrix_ntransfer_livecrootxf_to_livecroot_acc_patch   (begp:endp)) ; this%matrix_ntransfer_livecrootxf_to_livecroot_acc_patch   (:) = nan 
+       allocate(this%matrix_ntransfer_deadcrootst_to_deadcrootxf_acc_patch (begp:endp)) ; this%matrix_ntransfer_deadcrootst_to_deadcrootxf_acc_patch (:) = nan 
+       allocate(this%matrix_ntransfer_deadcrootxf_to_deadcroot_acc_patch   (begp:endp)) ; this%matrix_ntransfer_deadcrootxf_to_deadcroot_acc_patch   (:) = nan 
+       allocate(this%matrix_ntransfer_grainst_to_grainxf_acc_patch         (begp:endp)) ; this%matrix_ntransfer_grainst_to_grainxf_acc_patch         (:) = nan 
+       allocate(this%matrix_ntransfer_grainxf_to_grain_acc_patch           (begp:endp)) ; this%matrix_ntransfer_grainxf_to_grain_acc_patch           (:) = nan 
+       allocate(this%matrix_ntransfer_livestem_to_deadstem_acc_patch       (begp:endp)) ; this%matrix_ntransfer_livestem_to_deadstem_acc_patch       (:) = nan 
+       allocate(this%matrix_ntransfer_livecroot_to_deadcroot_acc_patch     (begp:endp)) ; this%matrix_ntransfer_livecroot_to_deadcroot_acc_patch     (:) = nan 
+
+       allocate(this%matrix_ntransfer_retransn_to_leaf_acc_patch           (begp:endp)) ; this%matrix_ntransfer_retransn_to_leaf_acc_patch           (:) = nan 
+       allocate(this%matrix_ntransfer_retransn_to_leafst_acc_patch         (begp:endp)) ; this%matrix_ntransfer_retransn_to_leafst_acc_patch         (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_froot_acc_patch          (begp:endp)) ; this%matrix_ntransfer_retransn_to_froot_acc_patch          (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_frootst_acc_patch        (begp:endp)) ; this%matrix_ntransfer_retransn_to_frootst_acc_patch        (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_livestem_acc_patch       (begp:endp)) ; this%matrix_ntransfer_retransn_to_livestem_acc_patch       (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_livestemst_acc_patch     (begp:endp)) ; this%matrix_ntransfer_retransn_to_livestemst_acc_patch     (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_deadstem_acc_patch       (begp:endp)) ; this%matrix_ntransfer_retransn_to_deadstem_acc_patch       (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_deadstemst_acc_patch     (begp:endp)) ; this%matrix_ntransfer_retransn_to_deadstemst_acc_patch     (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_livecroot_acc_patch      (begp:endp)) ; this%matrix_ntransfer_retransn_to_livecroot_acc_patch      (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_livecrootst_acc_patch    (begp:endp)) ; this%matrix_ntransfer_retransn_to_livecrootst_acc_patch    (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_deadcroot_acc_patch      (begp:endp)) ; this%matrix_ntransfer_retransn_to_deadcroot_acc_patch      (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_deadcrootst_acc_patch    (begp:endp)) ; this%matrix_ntransfer_retransn_to_deadcrootst_acc_patch    (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_grain_acc_patch          (begp:endp)) ; this%matrix_ntransfer_retransn_to_grain_acc_patch          (:) = nan
+       allocate(this%matrix_ntransfer_retransn_to_grainst_acc_patch        (begp:endp)) ; this%matrix_ntransfer_retransn_to_grainst_acc_patch        (:) = nan
+
+       allocate(this%matrix_ntransfer_leaf_to_retransn_acc_patch           (begp:endp)) ; this%matrix_ntransfer_leaf_to_retransn_acc_patch           (:) = nan
+       allocate(this%matrix_ntransfer_froot_to_retransn_acc_patch          (begp:endp)) ; this%matrix_ntransfer_froot_to_retransn_acc_patch          (:) = nan
+       allocate(this%matrix_ntransfer_livestem_to_retransn_acc_patch       (begp:endp)) ; this%matrix_ntransfer_livestem_to_retransn_acc_patch       (:) = nan
+       allocate(this%matrix_ntransfer_livecroot_to_retransn_acc_patch      (begp:endp)) ; this%matrix_ntransfer_livecroot_to_retransn_acc_patch      (:) = nan  
+
+       allocate(this%matrix_nturnover_leaf_acc_patch                       (begp:endp)) ; this%matrix_nturnover_leaf_acc_patch                       (:) = nan 
+       allocate(this%matrix_nturnover_leafst_acc_patch                     (begp:endp)) ; this%matrix_nturnover_leafst_acc_patch                     (:) = nan 
+       allocate(this%matrix_nturnover_leafxf_acc_patch                     (begp:endp)) ; this%matrix_nturnover_leafxf_acc_patch                     (:) = nan 
+       allocate(this%matrix_nturnover_froot_acc_patch                      (begp:endp)) ; this%matrix_nturnover_froot_acc_patch                      (:) = nan 
+       allocate(this%matrix_nturnover_frootst_acc_patch                    (begp:endp)) ; this%matrix_nturnover_frootst_acc_patch                    (:) = nan 
+       allocate(this%matrix_nturnover_frootxf_acc_patch                    (begp:endp)) ; this%matrix_nturnover_frootxf_acc_patch                    (:) = nan 
+       allocate(this%matrix_nturnover_livestem_acc_patch                   (begp:endp)) ; this%matrix_nturnover_livestem_acc_patch                   (:) = nan 
+       allocate(this%matrix_nturnover_livestemst_acc_patch                 (begp:endp)) ; this%matrix_nturnover_livestemst_acc_patch                 (:) = nan 
+       allocate(this%matrix_nturnover_livestemxf_acc_patch                 (begp:endp)) ; this%matrix_nturnover_livestemxf_acc_patch                 (:) = nan 
+       allocate(this%matrix_nturnover_deadstem_acc_patch                   (begp:endp)) ; this%matrix_nturnover_deadstem_acc_patch                   (:) = nan 
+       allocate(this%matrix_nturnover_deadstemst_acc_patch                 (begp:endp)) ; this%matrix_nturnover_deadstemst_acc_patch                 (:) = nan 
+       allocate(this%matrix_nturnover_deadstemxf_acc_patch                 (begp:endp)) ; this%matrix_nturnover_deadstemxf_acc_patch                 (:) = nan 
+       allocate(this%matrix_nturnover_livecroot_acc_patch                  (begp:endp)) ; this%matrix_nturnover_livecroot_acc_patch                  (:) = nan 
+       allocate(this%matrix_nturnover_livecrootst_acc_patch                (begp:endp)) ; this%matrix_nturnover_livecrootst_acc_patch                (:) = nan 
+       allocate(this%matrix_nturnover_livecrootxf_acc_patch                (begp:endp)) ; this%matrix_nturnover_livecrootxf_acc_patch                (:) = nan 
+       allocate(this%matrix_nturnover_deadcroot_acc_patch                  (begp:endp)) ; this%matrix_nturnover_deadcroot_acc_patch                  (:) = nan 
+       allocate(this%matrix_nturnover_deadcrootst_acc_patch                (begp:endp)) ; this%matrix_nturnover_deadcrootst_acc_patch                (:) = nan 
+       allocate(this%matrix_nturnover_deadcrootxf_acc_patch                (begp:endp)) ; this%matrix_nturnover_deadcrootxf_acc_patch                (:) = nan 
+       allocate(this%matrix_nturnover_grain_acc_patch                      (begp:endp)) ; this%matrix_nturnover_grain_acc_patch                      (:) = nan 
+       allocate(this%matrix_nturnover_grainst_acc_patch                    (begp:endp)) ; this%matrix_nturnover_grainst_acc_patch                    (:) = nan 
+       allocate(this%matrix_nturnover_grainxf_acc_patch                    (begp:endp)) ; this%matrix_nturnover_grainxf_acc_patch                    (:) = nan 
+       allocate(this%matrix_nturnover_retransn_acc_patch                   (begp:endp)) ; this%matrix_nturnover_retransn_acc_patch                   (:) = nan 
+    end if
 
   end subroutine InitAllocate
 
@@ -200,12 +504,25 @@ contains
     !-------------------------------
     ! patch state variables 
     !-------------------------------
+
+    this%leafcn_t_evolving_patch(begp:endp) = spval
+    call hist_addfld1d (fname='LEAFCN_TARGET', units='gC/gN', &
+        avgflag='A', long_name='Target leaf C:N; compare against leafC/leafN', &
+        ptr_patch=this%leafcn_t_evolving_patch)
     
     if (use_crop) then
-       this%grainn_patch(begp:endp) = spval
-       call hist_addfld1d (fname='GRAINN', units='gN/m^2', &
-            avgflag='A', long_name='grain N', &
-            ptr_patch=this%grainn_patch)
+       this%reproductiven_patch(begp:endp,:) = spval
+       do k = 1, nrepr
+          data1dptr => this%reproductiven_patch(:,k)
+          call hist_addfld1d ( &
+               ! e.g., GRAINN
+               fname=get_repr_hist_fname(k)//'N', &
+               units='gN/m^2', &
+               avgflag='A', &
+               long_name=get_repr_longname(k)//' N', &
+               ptr_patch=data1dptr)
+       end do
+
        call hist_addfld1d (fname='CROPSEEDN_DEFICIT', units='gN/m^2', &
             avgflag='A', long_name='N used for crop seed that needs to be repaid', &
             ptr_patch=this%cropseedn_deficit_patch, default='inactive')
@@ -225,6 +542,24 @@ contains
     call hist_addfld1d (fname='LEAFN_XFER', units='gN/m^2', &
          avgflag='A', long_name='leaf N transfer', &
          ptr_patch=this%leafn_xfer_patch, default='inactive')     
+
+    if(use_matrixcn)then
+       this%matrix_cap_leafn_patch(begp:endp) = spval
+       call hist_addfld1d (fname='LEAFN_CAP', units='gN/m^2', &
+            avgflag='I', long_name='leaf N capacity', &
+            ptr_patch=this%matrix_cap_leafn_patch)
+
+       this%matrix_cap_leafn_storage_patch(begp:endp) = spval
+       call hist_addfld1d (fname='LEAFN_STORAGE_CAP', units='gN/m^2', &
+            avgflag='I', long_name='leaf N storage capacity', &
+            ptr_patch=this%matrix_cap_leafn_storage_patch, default='inactive')     
+
+       this%matrix_cap_leafn_xfer_patch(begp:endp) = spval
+       call hist_addfld1d (fname='LEAFN_XFER_CAP', units='gN/m^2', &
+            avgflag='I', long_name='leaf N transfer capacity', &
+            ptr_patch=this%matrix_cap_leafn_xfer_patch, default='inactive')     
+
+    end if
 
     if ( use_fun ) then
        this%leafn_storage_xfer_acc_patch(begp:endp) = spval
@@ -253,6 +588,24 @@ contains
          avgflag='A', long_name='fine root N transfer', &
          ptr_patch=this%frootn_xfer_patch, default='inactive')     
 
+    if(use_matrixcn)then
+       this%matrix_cap_frootn_patch(begp:endp) = spval
+       call hist_addfld1d (fname='FROOTN_CAP', units='gN/m^2', &
+            avgflag='I', long_name='fine root N capacity', &
+            ptr_patch=this%matrix_cap_frootn_patch)
+
+       this%matrix_cap_frootn_storage_patch(begp:endp) = spval
+       call hist_addfld1d (fname='FROOTN_STORAGE_CAP', units='gN/m^2', &
+            avgflag='I', long_name='fine root N storage capacity', &
+            ptr_patch=this%matrix_cap_frootn_storage_patch, default='inactive')     
+
+       this%matrix_cap_frootn_xfer_patch(begp:endp) = spval
+       call hist_addfld1d (fname='FROOTN_XFER_CAP', units='gN/m^2', &
+            avgflag='I', long_name='fine root N transfer capacity', &
+            ptr_patch=this%matrix_cap_frootn_xfer_patch, default='inactive')     
+
+    end if
+
     this%livestemn_patch(begp:endp) = spval
     call hist_addfld1d (fname='LIVESTEMN', units='gN/m^2', &
          avgflag='A', long_name='live stem N', &
@@ -267,6 +620,24 @@ contains
     call hist_addfld1d (fname='LIVESTEMN_XFER', units='gN/m^2', &
          avgflag='A', long_name='live stem N transfer', &
          ptr_patch=this%livestemn_xfer_patch, default='inactive')     
+
+    if(use_matrixcn)then
+       this%matrix_cap_livestemn_patch(begp:endp) = spval
+       call hist_addfld1d (fname='LIVESTEMN_CAP', units='gN/m^2', &
+            avgflag='I', long_name='live stem N capacity', &
+            ptr_patch=this%matrix_cap_livestemn_patch)
+
+       this%matrix_cap_livestemn_storage_patch(begp:endp) = spval
+       call hist_addfld1d (fname='LIVESTEMN_STORAGE_CAP', units='gN/m^2', &
+            avgflag='I', long_name='live stem N storage capacity', &
+            ptr_patch=this%matrix_cap_livestemn_storage_patch, default='inactive')    
+
+       this%matrix_cap_livestemn_xfer_patch(begp:endp) = spval
+       call hist_addfld1d (fname='LIVESTEMN_XFER_CAP', units='gN/m^2', &
+            avgflag='I', long_name='live stem N transfer capacity', &
+            ptr_patch=this%matrix_cap_livestemn_xfer_patch, default='inactive')     
+
+    end if
 
     this%deadstemn_patch(begp:endp) = spval
     call hist_addfld1d (fname='DEADSTEMN', units='gN/m^2', &
@@ -283,6 +654,24 @@ contains
          avgflag='A', long_name='dead stem N transfer', &
          ptr_patch=this%deadstemn_xfer_patch, default='inactive')    
 
+    if(use_matrixcn)then
+       this%matrix_cap_deadstemn_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DEADSTEMN_CAP', units='gN/m^2', &
+            avgflag='I', long_name='dead stem N capacity', &
+            ptr_patch=this%matrix_cap_deadstemn_patch)
+
+       this%matrix_cap_deadstemn_storage_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DEADSTEMN_STORAGE_CAP', units='gN/m^2', &
+            avgflag='I', long_name='dead stem N storage capacity', &
+            ptr_patch=this%matrix_cap_deadstemn_storage_patch, default='inactive')    
+
+       this%matrix_cap_deadstemn_xfer_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DEADSTEMN_XFER_CAP', units='gN/m^2', &
+            avgflag='I', long_name='dead stem N transfer capacity', &
+            ptr_patch=this%matrix_cap_deadstemn_xfer_patch, default='inactive')    
+
+    end if
+
     this%livecrootn_patch(begp:endp) = spval
     call hist_addfld1d (fname='LIVECROOTN', units='gN/m^2', &
          avgflag='A', long_name='live coarse root N', &
@@ -298,6 +687,24 @@ contains
          avgflag='A', long_name='live coarse root N transfer', &
          ptr_patch=this%livecrootn_xfer_patch, default='inactive')    
 
+    if(use_matrixcn)then
+       this%matrix_cap_livecrootn_patch(begp:endp) = spval
+       call hist_addfld1d (fname='LIVECROOTN_CAP', units='gN/m^2', &
+            avgflag='I', long_name='live coarse root N capacity', &
+            ptr_patch=this%matrix_cap_livecrootn_patch)
+
+       this%matrix_cap_livecrootn_storage_patch(begp:endp) = spval
+       call hist_addfld1d (fname='LIVECROOTN_STORAGE_CAP', units='gN/m^2', &
+            avgflag='I', long_name='live coarse root N storage capacity', &
+            ptr_patch=this%matrix_cap_livecrootn_storage_patch, default='inactive')    
+
+       this%matrix_cap_livecrootn_xfer_patch(begp:endp) = spval
+       call hist_addfld1d (fname='LIVECROOTN_XFER_CAP', units='gN/m^2', &
+            avgflag='I', long_name='live coarse root N transfer capacity', &
+            ptr_patch=this%matrix_cap_livecrootn_xfer_patch, default='inactive')    
+
+    end if
+
     this%deadcrootn_patch(begp:endp) = spval
     call hist_addfld1d (fname='DEADCROOTN', units='gN/m^2', &
          avgflag='A', long_name='dead coarse root N', &
@@ -312,6 +719,24 @@ contains
     call hist_addfld1d (fname='DEADCROOTN_XFER', units='gN/m^2', &
          avgflag='A', long_name='dead coarse root N transfer', &
          ptr_patch=this%deadcrootn_xfer_patch, default='inactive')    
+
+    if(use_matrixcn)then
+       this%matrix_cap_deadcrootn_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DEADCROOTN_CAP', units='gN/m^2', &
+            avgflag='I', long_name='dead coarse root N capacity', &
+            ptr_patch=this%matrix_cap_deadcrootn_patch)
+
+       this%matrix_cap_deadcrootn_storage_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DEADCROOTN_STORAGE_CAP', units='gN/m^2', &
+            avgflag='I', long_name='dead coarse root N storage capacity', &
+            ptr_patch=this%matrix_cap_deadcrootn_storage_patch, default='inactive')    
+
+       this%matrix_cap_deadcrootn_xfer_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DEADCROOTN_XFER_CAP', units='gN/m^2', &
+            avgflag='I', long_name='dead coarse root N transfer capacity', &
+            ptr_patch=this%matrix_cap_deadcrootn_xfer_patch, default='inactive')    
+
+    end if
 
     this%retransn_patch(begp:endp) = spval
     call hist_addfld1d (fname='RETRANSN', units='gN/m^2', &
@@ -357,15 +782,7 @@ contains
          avgflag='A', long_name='pool for seeding new PFTs via dynamic landcover', &
          ptr_gcell=this%seedn_grc)
 
-    this%totecosysn_col(begc:endc) = spval
-    call hist_addfld1d (fname='TOTECOSYSN', units='gN/m^2', &
-         avgflag='A', long_name='total ecosystem N, excluding product pools', &
-         ptr_col=this%totecosysn_col)
 
-    this%totn_col(begc:endc) = spval
-    call hist_addfld1d (fname='TOTCOLN', units='gN/m^2', &
-         avgflag='A', long_name='total column-level N, excluding product pools', &
-         ptr_col=this%totn_col)
 
   end subroutine InitHistory
 
@@ -394,11 +811,11 @@ contains
     integer :: special_patch (bounds%endp-bounds%begp+1) ! special landunit filter - patches
     !------------------------------------------------------------------------
 
-    SHR_ASSERT_ALL((ubound(leafc_patch)          == (/bounds%endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(leafc_storage_patch)  == (/bounds%endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(frootc_patch)         == (/bounds%endp/)), errMsg(sourcefile, __LINE__))   
-    SHR_ASSERT_ALL((ubound(frootc_storage_patch) == (/bounds%endp/)), errMsg(sourcefile, __LINE__))   
-    SHR_ASSERT_ALL((ubound(deadstemc_patch)      == (/bounds%endp/)), errMsg(sourcefile, __LINE__))
+    SHR_ASSERT_ALL_FL((ubound(leafc_patch)          == (/bounds%endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(leafc_storage_patch)  == (/bounds%endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(frootc_patch)         == (/bounds%endp/)), sourcefile, __LINE__)   
+    SHR_ASSERT_ALL_FL((ubound(frootc_storage_patch) == (/bounds%endp/)), sourcefile, __LINE__)   
+    SHR_ASSERT_ALL_FL((ubound(deadstemc_patch)      == (/bounds%endp/)), sourcefile, __LINE__)
 
     ! Set column filters
 
@@ -428,69 +845,246 @@ contains
 
     do p = bounds%begp,bounds%endp
 
+       this%leafcn_t_evolving_patch(p) = pftcon%leafcn(patch%itype(p))
+
        l = patch%landunit(p)
        if (lun%itype(l) == istsoil .or. lun%itype(l) == istcrop) then
 
           if (patch%itype(p) == noveg) then
-             this%leafn_patch(p) = 0._r8
-             this%leafn_storage_patch(p) = 0._r8
+             this%leafn_patch(p)                           = 0._r8
+             this%leafn_storage_patch(p)                   = 0._r8
+             if(use_matrixcn)then
+                this%matrix_cap_leafn_patch(p)             = 0._r8
+                this%matrix_cap_leafn_storage_patch(p)     = 0._r8
+             end if
              if (MM_Nuptake_opt .eqv. .true.) then   
-                this%frootn_patch(p) = 0._r8            
-                this%frootn_storage_patch(p) = 0._r8    
+                this%frootn_patch(p)                       = 0._r8            
+                this%frootn_storage_patch(p)               = 0._r8    
+                if(use_matrixcn)then
+                   this%matrix_cap_frootn_patch(p)         = 0._r8            
+                   this%matrix_cap_frootn_storage_patch(p) = 0._r8    
+                end if
              end if 
           else
-             this%leafn_patch(p)         = leafc_patch(p)         / pftcon%leafcn(patch%itype(p))
-             this%leafn_storage_patch(p) = leafc_storage_patch(p) / pftcon%leafcn(patch%itype(p))
+             this%leafn_patch(p)                           = leafc_patch(p)         / this%leafcn_t_evolving_patch(p)
+             this%leafn_storage_patch(p)                   = leafc_storage_patch(p) / this%leafcn_t_evolving_patch(p)
+             if(use_matrixcn)then
+                this%matrix_cap_leafn_patch(p)             = leafc_patch(p)         / this%leafcn_t_evolving_patch(p)
+                this%matrix_cap_leafn_storage_patch(p)     = leafc_storage_patch(p) / this%leafcn_t_evolving_patch(p)
+             end if
              if (MM_Nuptake_opt .eqv. .true.) then  
-                this%frootn_patch(p) = frootc_patch(p) / pftcon%frootcn(patch%itype(p))           
-                this%frootn_storage_patch(p) = frootc_storage_patch(p) / pftcon%frootcn(patch%itype(p))   
+                this%frootn_patch(p)                       = frootc_patch(p) / pftcon%frootcn(patch%itype(p))           
+                this%frootn_storage_patch(p)               = frootc_storage_patch(p) / pftcon%frootcn(patch%itype(p))   
+                if(use_matrixcn)then
+                   this%matrix_cap_frootn_patch(p)         = frootc_patch(p) / pftcon%frootcn(patch%itype(p))           
+                   this%matrix_cap_frootn_storage_patch(p) = frootc_storage_patch(p) / pftcon%frootcn(patch%itype(p))   
+                end if
              end if 
           end if
 
-          this%leafn_xfer_patch(p)        = 0._r8
+          this%leafn_xfer_patch(p)                         = 0._r8
+          if(use_matrixcn)then
+             this%matrix_cap_leafn_xfer_patch(p)           = 0._r8
+          end if
 
-          this%leafn_storage_xfer_acc_patch(p)        = 0._r8
-          this%storage_ndemand_patch(p)   = 0._r8
+          this%leafn_storage_xfer_acc_patch(p)             = 0._r8
+          this%storage_ndemand_patch(p)                    = 0._r8
 
           if ( use_crop )then
-             this%grainn_patch(p)         = 0._r8
-             this%grainn_storage_patch(p) = 0._r8
-             this%grainn_xfer_patch(p)    = 0._r8
-             this%cropseedn_deficit_patch(p)  = 0._r8
+             this%reproductiven_patch(p,:)         = 0._r8
+             this%reproductiven_storage_patch(p,:) = 0._r8
+             this%reproductiven_xfer_patch(p,:)    = 0._r8
+             if(use_matrixcn)then
+                this%matrix_cap_repron_patch(p)            = 0._r8
+                this%matrix_cap_repron_storage_patch(p)    = 0._r8
+                this%matrix_cap_repron_xfer_patch(p)       = 0._r8
+             end if
+             this%cropseedn_deficit_patch(p)               = 0._r8
           end if
           if (MM_Nuptake_opt .eqv. .false.) then  ! if not running in floating CN ratio option 
-             this%frootn_patch(p)            = 0._r8
-             this%frootn_storage_patch(p)    = 0._r8
+             this%frootn_patch(p)                          = 0._r8
+             this%frootn_storage_patch(p)                  = 0._r8
+             if(use_matrixcn)then
+                this%matrix_cap_frootn_patch(p)            = 0._r8            
+                this%matrix_cap_frootn_storage_patch(p)    = 0._r8    
+             end if
           end if 
-          this%frootn_xfer_patch(p)       = 0._r8
-          this%livestemn_patch(p)         = 0._r8
-          this%livestemn_storage_patch(p) = 0._r8
-          this%livestemn_xfer_patch(p)    = 0._r8
+          this%frootn_xfer_patch(p)                        = 0._r8
+          this%livestemn_patch(p)                          = 0._r8
+          this%livestemn_storage_patch(p)                  = 0._r8
+          this%livestemn_xfer_patch(p)                     = 0._r8
+          if(use_matrixcn)then
+             this%matrix_cap_frootn_xfer_patch(p)          = 0._r8
+             this%matrix_cap_livestemn_patch(p)            = 0._r8
+             this%matrix_cap_livestemn_storage_patch(p)    = 0._r8
+             this%matrix_cap_livestemn_xfer_patch(p)       = 0._r8
+          end if
 
           ! tree types need to be initialized with some stem mass so that
           ! roughness length is not zero in canopy flux calculation
 
           if (pftcon%woody(patch%itype(p)) == 1._r8) then
-             this%deadstemn_patch(p) = deadstemc_patch(p) / pftcon%deadwdcn(patch%itype(p))
+             this%deadstemn_patch(p)                       = deadstemc_patch(p) / pftcon%deadwdcn(patch%itype(p))
+             if(use_matrixcn)then
+                this%matrix_cap_deadstemn_patch(p)         = deadstemc_patch(p) / pftcon%deadwdcn(patch%itype(p))
+             end if
           else
-             this%deadstemn_patch(p) = 0._r8
+             this%deadstemn_patch(p)                       = 0._r8
+             if(use_matrixcn)then
+                this%matrix_cap_deadstemn_patch(p)         = 0._r8
+             end if
           end if
 
-          this%deadstemn_storage_patch(p)  = 0._r8
-          this%deadstemn_xfer_patch(p)     = 0._r8
-          this%livecrootn_patch(p)         = 0._r8
-          this%livecrootn_storage_patch(p) = 0._r8
-          this%livecrootn_xfer_patch(p)    = 0._r8
-          this%deadcrootn_patch(p)         = 0._r8
-          this%deadcrootn_storage_patch(p) = 0._r8
-          this%deadcrootn_xfer_patch(p)    = 0._r8
-          this%retransn_patch(p)           = 0._r8
-          this%npool_patch(p)              = 0._r8
-          this%ntrunc_patch(p)             = 0._r8
-          this%dispvegn_patch(p)           = 0._r8
-          this%storvegn_patch(p)           = 0._r8
-          this%totvegn_patch(p)            = 0._r8
-          this%totn_patch(p)               = 0._r8
+          this%deadstemn_storage_patch(p)                  = 0._r8
+          this%deadstemn_xfer_patch(p)                     = 0._r8
+          if(use_matrixcn)then
+             this%matrix_cap_deadstemn_storage_patch(p)    = 0._r8
+             this%matrix_cap_deadstemn_xfer_patch(p)       = 0._r8
+          end if
+
+          this%livecrootn_patch(p)                         = 0._r8
+          this%livecrootn_storage_patch(p)                 = 0._r8
+          this%livecrootn_xfer_patch(p)                    = 0._r8
+          this%deadcrootn_patch(p)                         = 0._r8
+          this%deadcrootn_storage_patch(p)                 = 0._r8
+          this%deadcrootn_xfer_patch(p)                    = 0._r8
+          if(use_matrixcn)then
+             this%matrix_cap_livecrootn_patch(p)           = 0._r8
+             this%matrix_cap_livecrootn_storage_patch(p)   = 0._r8
+             this%matrix_cap_livecrootn_xfer_patch(p)      = 0._r8
+             this%matrix_cap_deadcrootn_patch(p)           = 0._r8
+             this%matrix_cap_deadcrootn_storage_patch(p)   = 0._r8
+             this%matrix_cap_deadcrootn_xfer_patch(p)      = 0._r8
+          end if
+          this%retransn_patch(p)                           = 0._r8
+          this%npool_patch(p)                              = 0._r8
+          this%ntrunc_patch(p)                             = 0._r8
+          this%dispvegn_patch(p)                           = 0._r8
+          this%storvegn_patch(p)                           = 0._r8
+          this%totvegn_patch(p)                            = 0._r8
+          this%totn_patch(p)                               = 0._r8
+
+          if(use_matrixcn)then
+          ! for matrix spin up and capacity calculation
+             this%leafn0_patch(p)              = 1.e-30_r8
+             this%leafn0_storage_patch(p)      = 1.e-30_r8
+             this%leafn0_xfer_patch(p)         = 1.e-30_r8
+             this%frootn0_patch(p)             = 1.e-30_r8
+             this%frootn0_storage_patch(p)     = 1.e-30_r8
+             this%frootn0_xfer_patch(p)        = 1.e-30_r8
+             this%livestemn0_patch(p)          = 1.e-30_r8
+             this%livestemn0_storage_patch(p)  = 1.e-30_r8
+             this%livestemn0_xfer_patch(p)     = 1.e-30_r8
+             this%deadstemn0_patch(p)          = 1.e-30_r8
+             this%deadstemn0_storage_patch(p)  = 1.e-30_r8
+             this%deadstemn0_xfer_patch(p)     = 1.e-30_r8
+             this%livecrootn0_patch(p)         = 1.e-30_r8
+             this%livecrootn0_storage_patch(p) = 1.e-30_r8
+             this%livecrootn0_xfer_patch(p)    = 1.e-30_r8
+             this%deadcrootn0_patch(p)         = 1.e-30_r8
+             this%deadcrootn0_storage_patch(p) = 1.e-30_r8
+             this%deadcrootn0_xfer_patch(p)    = 1.e-30_r8
+             this%repron0_patch(p)             = 1.e-30_r8
+             this%repron0_storage_patch(p)     = 1.e-30_r8
+             this%repron0_xfer_patch(p)        = 1.e-30_r8
+             this%retransn0_patch(p)           = 1.e-30_r8
+
+             this%leafn_SASUsave_patch(p)              = 0._r8
+             this%leafn_storage_SASUsave_patch(p)      = 0._r8
+             this%leafn_xfer_SASUsave_patch(p)         = 0._r8
+             this%frootn_SASUsave_patch(p)             = 0._r8
+             this%frootn_storage_SASUsave_patch(p)     = 0._r8
+             this%frootn_xfer_SASUsave_patch(p)        = 0._r8
+             this%livestemn_SASUsave_patch(p)          = 0._r8
+             this%livestemn_storage_SASUsave_patch(p)  = 0._r8
+             this%livestemn_xfer_SASUsave_patch(p)     = 0._r8
+             this%deadstemn_SASUsave_patch(p)          = 0._r8
+             this%deadstemn_storage_SASUsave_patch(p)  = 0._r8
+             this%deadstemn_xfer_SASUsave_patch(p)     = 0._r8
+             this%livecrootn_SASUsave_patch(p)         = 0._r8
+             this%livecrootn_storage_SASUsave_patch(p) = 0._r8
+             this%livecrootn_xfer_SASUsave_patch(p)    = 0._r8
+             this%deadcrootn_SASUsave_patch(p)         = 0._r8
+             this%deadcrootn_storage_SASUsave_patch(p) = 0._r8
+             this%deadcrootn_xfer_SASUsave_patch(p)    = 0._r8
+             this%grainn_SASUsave_patch(p)             = 0._r8
+             this%grainn_storage_SASUsave_patch(p)     = 0._r8
+             
+             this%matrix_nalloc_leaf_acc_patch                          (p) = 0._r8 
+             this%matrix_nalloc_leafst_acc_patch                        (p) = 0._r8
+             this%matrix_nalloc_froot_acc_patch                         (p) = 0._r8
+             this%matrix_nalloc_frootst_acc_patch                       (p) = 0._r8
+             this%matrix_nalloc_livestem_acc_patch                      (p) = 0._r8
+             this%matrix_nalloc_livestemst_acc_patch                    (p) = 0._r8
+             this%matrix_nalloc_deadstem_acc_patch                      (p) = 0._r8
+             this%matrix_nalloc_deadstemst_acc_patch                    (p) = 0._r8
+             this%matrix_nalloc_livecroot_acc_patch                     (p) = 0._r8
+             this%matrix_nalloc_livecrootst_acc_patch                   (p) = 0._r8
+             this%matrix_nalloc_deadcroot_acc_patch                     (p) = 0._r8
+             this%matrix_nalloc_deadcrootst_acc_patch                   (p) = 0._r8
+             this%matrix_nalloc_grain_acc_patch                         (p) = 0._r8
+             this%matrix_nalloc_grainst_acc_patch                       (p) = 0._r8
+
+             this%matrix_ntransfer_leafst_to_leafxf_acc_patch           (p) = 0._r8
+             this%matrix_ntransfer_leafxf_to_leaf_acc_patch             (p) = 0._r8
+             this%matrix_ntransfer_frootst_to_frootxf_acc_patch         (p) = 0._r8
+             this%matrix_ntransfer_frootxf_to_froot_acc_patch           (p) = 0._r8
+             this%matrix_ntransfer_livestemst_to_livestemxf_acc_patch   (p) = 0._r8
+             this%matrix_ntransfer_livestemxf_to_livestem_acc_patch     (p) = 0._r8
+             this%matrix_ntransfer_deadstemst_to_deadstemxf_acc_patch   (p) = 0._r8
+             this%matrix_ntransfer_deadstemxf_to_deadstem_acc_patch     (p) = 0._r8
+             this%matrix_ntransfer_livecrootst_to_livecrootxf_acc_patch (p) = 0._r8
+             this%matrix_ntransfer_livecrootxf_to_livecroot_acc_patch   (p) = 0._r8
+             this%matrix_ntransfer_deadcrootst_to_deadcrootxf_acc_patch (p) = 0._r8
+             this%matrix_ntransfer_deadcrootxf_to_deadcroot_acc_patch   (p) = 0._r8
+             this%matrix_ntransfer_grainst_to_grainxf_acc_patch         (p) = 0._r8
+             this%matrix_ntransfer_grainxf_to_grain_acc_patch           (p) = 0._r8
+             this%matrix_ntransfer_livestem_to_deadstem_acc_patch       (p) = 0._r8
+             this%matrix_ntransfer_livecroot_to_deadcroot_acc_patch     (p) = 0._r8
+
+             this%matrix_ntransfer_retransn_to_leaf_acc_patch           (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_leafst_acc_patch         (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_froot_acc_patch          (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_frootst_acc_patch        (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_livestem_acc_patch       (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_livestemst_acc_patch     (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_deadstem_acc_patch       (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_deadstemst_acc_patch     (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_livecroot_acc_patch      (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_livecrootst_acc_patch    (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_deadcroot_acc_patch      (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_deadcrootst_acc_patch    (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_grain_acc_patch          (p) = 0._r8
+             this%matrix_ntransfer_retransn_to_grainst_acc_patch        (p) = 0._r8
+
+             this%matrix_ntransfer_leaf_to_retransn_acc_patch           (p) = 0._r8
+             this%matrix_ntransfer_froot_to_retransn_acc_patch          (p) = 0._r8
+             this%matrix_ntransfer_livestem_to_retransn_acc_patch       (p) = 0._r8
+             this%matrix_ntransfer_livecroot_to_retransn_acc_patch      (p) = 0._r8
+
+             this%matrix_nturnover_leaf_acc_patch                       (p) = 0._r8 
+             this%matrix_nturnover_leafst_acc_patch                     (p) = 0._r8 
+             this%matrix_nturnover_leafxf_acc_patch                     (p) = 0._r8 
+             this%matrix_nturnover_froot_acc_patch                      (p) = 0._r8 
+             this%matrix_nturnover_frootst_acc_patch                    (p) = 0._r8 
+             this%matrix_nturnover_frootxf_acc_patch                    (p) = 0._r8 
+             this%matrix_nturnover_livestem_acc_patch                   (p) = 0._r8 
+             this%matrix_nturnover_livestemst_acc_patch                 (p) = 0._r8 
+             this%matrix_nturnover_livestemxf_acc_patch                 (p) = 0._r8 
+             this%matrix_nturnover_deadstem_acc_patch                   (p) = 0._r8 
+             this%matrix_nturnover_deadstemst_acc_patch                 (p) = 0._r8 
+             this%matrix_nturnover_deadstemxf_acc_patch                 (p) = 0._r8 
+             this%matrix_nturnover_livecroot_acc_patch                  (p) = 0._r8 
+             this%matrix_nturnover_livecrootst_acc_patch                (p) = 0._r8 
+             this%matrix_nturnover_livecrootxf_acc_patch                (p) = 0._r8 
+             this%matrix_nturnover_deadcroot_acc_patch                  (p) = 0._r8 
+             this%matrix_nturnover_deadcrootst_acc_patch                (p) = 0._r8 
+             this%matrix_nturnover_deadcrootxf_acc_patch                (p) = 0._r8 
+             this%matrix_nturnover_grain_acc_patch                      (p) = 0._r8 
+             this%matrix_nturnover_grainst_acc_patch                    (p) = 0._r8 
+             this%matrix_nturnover_grainxf_acc_patch                    (p) = 0._r8 
+             this%matrix_nturnover_retransn_acc_patch                   (p) = 0._r8 
+          end if !use_matrixcn
        end if
     end do
 
@@ -502,9 +1096,7 @@ contains
        l = col%landunit(c)
        if (lun%itype(l) == istsoil .or. lun%itype(l) == istcrop) then
           ! total nitrogen pools
-          this%totecosysn_col(c) = 0._r8
           this%totn_p2c_col(c)   = 0._r8
-          this%totn_col(c)       = 0._r8
        end if
     end do
 
@@ -527,14 +1119,14 @@ contains
   !-----------------------------------------------------------------------
   subroutine Restart ( this,  bounds, ncid, flag, leafc_patch, &
                        leafc_storage_patch, frootc_patch, frootc_storage_patch, &
-                       deadstemc_patch, filter_reseed_patch, num_reseed_patch )
+                       deadstemc_patch, filter_reseed_patch, num_reseed_patch, &
+                       spinup_factor_deadwood )
     !
     ! !DESCRIPTION: 
     ! Read/write restart data 
     !
     ! !USES:
     use restUtilMod
-    use ncdio_pio
     use clm_varctl             , only : spinup_state, use_cndv
     use clm_time_manager       , only : get_nstep, is_restart
     use clm_varctl             , only : MM_Nuptake_opt   
@@ -552,12 +1144,13 @@ contains
     real(r8)          , intent(in) :: deadstemc_patch(bounds%begp:)
     integer           , intent(in) :: filter_reseed_patch(:)
     integer           , intent(in) :: num_reseed_patch
+    real(r8)          , intent(in) :: spinup_factor_deadwood
     !
     ! !LOCAL VARIABLES:
-    integer            :: i, p, l
+    integer            :: i, p, l, k
     logical            :: readvar
-    real(r8), pointer  :: ptr1d(:)   ! temp. pointers for slicing larger arrays
-    character(len=128) :: varname    ! temporary
+    real(r8), pointer  :: data1dptr(:)   ! temp. pointers for slicing larger arrays
+    character(len=256) :: varname    ! temporary
     logical            :: exit_spinup  = .false.
     logical            :: enter_spinup = .false.
     integer            :: idata
@@ -582,6 +1175,72 @@ contains
     call restartvar(ncid=ncid, flag=flag, varname='leafn_xfer', xtype=ncd_double,  &
          dim1name='pft', long_name='', units='', &
          interpinic_flag='interp', readvar=readvar, data=this%leafn_xfer_patch) 
+!matrix
+    if(use_matrixcn)then
+       call restartvar(ncid=ncid, flag=flag, varname='leafn_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_leafn_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='leafn_storage_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_leafn_storage_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='leafn_xfer_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_leafn_xfer_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='leafn0', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%leafn0_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='leafn0_storage', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%leafn0_storage_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='leafn0_xfer', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%leafn0_xfer_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_leaf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_leaf_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_leafst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_leafst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_leafst_to_leafxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_leafst_to_leafxf_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_leafxf_to_leaf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_leafxf_to_leaf_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_restransn_to_leaf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_leaf_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_restransn_to_leafst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_leafst_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_leaf_to_retransn_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_leaf_to_retransn_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_leaf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_leaf_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_leafst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_leafst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_leafxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_leafxf_acc_patch) 
+     end if
 
      if ( use_fun ) then
         call restartvar(ncid=ncid, flag=flag, varname='leafn_storage_xfer_acc', xtype=ncd_double,  &
@@ -605,6 +1264,72 @@ contains
     call restartvar(ncid=ncid, flag=flag, varname='frootn_xfer', xtype=ncd_double,  &
          dim1name='pft', long_name='', units='', &
          interpinic_flag='interp', readvar=readvar, data=this%frootn_xfer_patch) 
+ 
+    if(use_matrixcn)then
+       call restartvar(ncid=ncid, flag=flag, varname='frootn_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_frootn_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='frootn_storage_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_frootn_storage_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='frootn_xfer_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_frootn_xfer_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='frootn0', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%frootn0_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='frootn0_storage', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%frootn0_storage_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='frootn0_xfer', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%frootn0_xfer_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_froot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_froot_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_frootst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_frootst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_frootst_to_frootxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_frootst_to_frootxf_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_frootxf_to_froot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_frootxf_to_froot_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_froot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_froot_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_frootst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_frootst_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_froot_to_retransn_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_froot_to_retransn_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_froot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_froot_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_frootst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_frootst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_frootxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_frootxf_acc_patch) 
+    end if
 
     call restartvar(ncid=ncid, flag=flag, varname='livestemn', xtype=ncd_double,  &
          dim1name='pft', long_name='', units='', &
@@ -654,6 +1379,272 @@ contains
          dim1name='pft', long_name='', units='', &
          interpinic_flag='interp', readvar=readvar, data=this%deadcrootn_xfer_patch) 
 
+    if(use_matrixcn)then
+       call restartvar(ncid=ncid, flag=flag, varname='livestemn_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_livestemn_patch) 
+ 
+       call restartvar(ncid=ncid, flag=flag, varname='livestemn_storage_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_livestemn_storage_patch) 
+ 
+       call restartvar(ncid=ncid, flag=flag, varname='livestemn_xfer_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_livestemn_xfer_patch) 
+ 
+       call restartvar(ncid=ncid, flag=flag, varname='deadstemn_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_deadstemn_patch) 
+  
+       call restartvar(ncid=ncid, flag=flag, varname='deadstemn_storage_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_deadstemn_storage_patch) 
+ 
+       call restartvar(ncid=ncid, flag=flag, varname='deadstemn_xfer_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_deadstemn_xfer_patch) 
+ 
+       call restartvar(ncid=ncid, flag=flag, varname='livecrootn_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_livecrootn_patch) 
+ 
+       call restartvar(ncid=ncid, flag=flag, varname='livecrootn_storage_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_livecrootn_storage_patch) 
+ 
+       call restartvar(ncid=ncid, flag=flag, varname='livecrootn_xfer_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_livecrootn_xfer_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='deadcrootn_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_deadcrootn_patch) 
+ 
+       call restartvar(ncid=ncid, flag=flag, varname='deadcrootn_storage_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_deadcrootn_storage_patch) 
+ 
+       call restartvar(ncid=ncid, flag=flag, varname='deadcrootn_xfer_cap', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_deadcrootn_xfer_patch) 
+ 
+       call restartvar(ncid=ncid, flag=flag, varname='livestemn0', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%livestemn0_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='livestemn0_storage', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%livestemn0_storage_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='livestemn0_xfer', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%livestemn0_xfer_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_livestem_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_livestem_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_livestemst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_livestemst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_livestemst_to_livestemxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_livestemst_to_livestemxf_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_livestemxf_to_livestem_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_livestemxf_to_livestem_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_livestem_to_deadstem_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_livestem_to_deadstem_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_livestem_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_livestem_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_livestemst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_livestemst_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_livestem_to_retransn_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_livestem_to_retransn_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_livestem_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_livestem_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_livestemst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_livestemst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_livestemxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_livestemxf_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='deadstemn0', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%deadstemn0_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='deadstemn0_storage', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%deadstemn0_storage_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='deadstemn0_xfer', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%deadstemn0_xfer_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_deadstem_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_deadstem_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_deadstemst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_deadstemst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_deadstemst_to_deadstemxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_deadstemst_to_deadstemxf_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_deadstemxf_to_deadstem_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_deadstemxf_to_deadstem_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_deadstem_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_deadstem_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_deadstemst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_deadstemst_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_deadstem_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_deadstem_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_deadstemst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_deadstemst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_deadstemxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_deadstemxf_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='livecrootn0', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%livecrootn0_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='livecrootn0_storage', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%livecrootn0_storage_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='livecrootn0_xfer', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%livecrootn0_xfer_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_livecroot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_livecroot_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_livecrootst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_livecrootst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_livecrootst_to_livecrootxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_livecrootst_to_livecrootxf_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_livecrootxf_to_livecroot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_livecrootxf_to_livecroot_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_livecroot_to_deadcroot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_livecroot_to_deadcroot_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_livecroot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_livecroot_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_livecrootst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_livecrootst_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_livecroot_to_retransn_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_livecroot_to_retransn_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_livecroot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_livecroot_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_livecrootst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_livecrootst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_livecrootxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_livecrootxf_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='deadcrootn0', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%deadcrootn0_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='deadcrootn0_storage', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%deadcrootn0_storage_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='deadcrootn0_xfer', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%deadcrootn0_xfer_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='retransn0', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%retransn0_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_deadcroot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_deadcroot_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_deadcrootst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_deadcrootst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_deadcrootst_to_deadcrootxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_deadcrootst_to_deadcrootxf_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_deadcrootxf_to_deadcroot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_deadcrootxf_to_deadcroot_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_deadcroot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_deadcroot_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_deadcrootst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_deadcrootst_acc_patch)
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_deadcroot_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_deadcroot_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_deadcrootst_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_deadcrootst_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_deadcrootxf_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_deadcrootxf_acc_patch) 
+
+       call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_retransn_acc', xtype=ncd_double,  &
+            dim1name='pft', long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_retransn_acc_patch) 
+    end if
+ 
     call restartvar(ncid=ncid, flag=flag, varname='retransn', xtype=ncd_double,  &
          dim1name='pft', long_name='', units='', &
          interpinic_flag='interp', readvar=readvar, data=this%retransn_patch) 
@@ -667,17 +1658,102 @@ contains
          interpinic_flag='interp', readvar=readvar, data=this%ntrunc_patch) 
 
     if (use_crop) then
-       call restartvar(ncid=ncid, flag=flag,  varname='grainn', xtype=ncd_double,  &
-            dim1name='pft',    long_name='grain N', units='gN/m2', &
-            interpinic_flag='interp', readvar=readvar, data=this%grainn_patch)
+       do k = 1, nrepr
+          data1dptr => this%reproductiven_patch(:,k)
+          ! e.g., grain-N
+          varname = get_repr_rest_fname(k)//'n'
+          call restartvar(ncid=ncid, flag=flag,  varname=varname, &
+               xtype=ncd_double,  &
+               dim1name='pft',    &
+               long_name=get_repr_longname(k)//' N', &
+               units='gN/m2', &
+               interpinic_flag='interp', readvar=readvar, data=data1dptr)
+       end do
 
-       call restartvar(ncid=ncid, flag=flag,  varname='grainn_storage', xtype=ncd_double,  &
-            dim1name='pft',    long_name='grain N storage', units='gN/m2', &
-            interpinic_flag='interp', readvar=readvar, data=this%grainn_storage_patch)
+       do k = 1, nrepr
+          data1dptr => this%reproductiven_storage_patch(:,k)
+          ! e.g., grain-N storage
+          varname = get_repr_rest_fname(k)//'n_storage'
+          call restartvar(ncid=ncid, flag=flag,  varname=varname, &
+               xtype=ncd_double,  &
+               dim1name='pft',    &
+               long_name=get_repr_longname(k)//' N storage', &
+               units='gN/m2', &
+               interpinic_flag='interp', readvar=readvar, data=data1dptr)
+       end do
 
-       call restartvar(ncid=ncid, flag=flag,  varname='grainn_xfer', xtype=ncd_double,  &
-            dim1name='pft',    long_name='grain N transfer', units='gN/m2', &
-            interpinic_flag='interp', readvar=readvar, data=this%grainn_xfer_patch)
+       if(use_matrixcn)then
+!--- Modify this...
+!       call restartvar(ncid=ncid, flag=flag,  varname='repron_cap', xtype=ncd_double,  &
+!            dim1name='pft',    long_name='grain N capacity', units='gN/m2', &
+!            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_repron_patch)
+!
+!       call restartvar(ncid=ncid, flag=flag,  varname='repron_storage_cap', xtype=ncd_double,  &
+!            dim1name='pft',    long_name='grain N storage capacity', units='gN/m2', &
+!            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_repron_storage_patch)
+!
+!       call restartvar(ncid=ncid, flag=flag,  varname='repron_xfer_cap', xtype=ncd_double,  &
+!            dim1name='pft',    long_name='grain N transfer capacity', units='gN/m2', &
+!            interpinic_flag='interp', readvar=readvar, data=this%matrix_cap_repron_xfer_patch)
+
+          call restartvar(ncid=ncid, flag=flag,  varname='repron0', xtype=ncd_double,  &
+               dim1name='pft',    long_name='Reproductive N0', units='gN/m2', &
+               interpinic_flag='interp', readvar=readvar, data=this%repron0_patch)
+
+          call restartvar(ncid=ncid, flag=flag,  varname='repron0_storage', xtype=ncd_double,  &
+               dim1name='pft',    long_name='Reproductive N0 storage', units='gN/m2', &
+               interpinic_flag='interp', readvar=readvar, data=this%repron0_storage_patch)
+
+          call restartvar(ncid=ncid, flag=flag,  varname='repron0_xfer', xtype=ncd_double,  &
+               dim1name='pft',    long_name='Reproductive N0 transfer', units='gN/m2', &
+               interpinic_flag='interp', readvar=readvar, data=this%repron0_xfer_patch)
+
+          call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_grain_acc', xtype=ncd_double,  &
+               dim1name='pft', long_name='', units='', &
+               interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_grain_acc_patch) 
+
+          call restartvar(ncid=ncid, flag=flag, varname='matrix_nalloc_grainst_acc', xtype=ncd_double,  &
+               dim1name='pft', long_name='', units='', &
+               interpinic_flag='interp', readvar=readvar, data=this%matrix_nalloc_grainst_acc_patch) 
+
+          call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_grainst_to_grainxf_acc', xtype=ncd_double,  &
+               dim1name='pft', long_name='', units='', &
+               interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_grainst_to_grainxf_acc_patch)
+
+          call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_grainxf_to_grain_acc', xtype=ncd_double,  &
+               dim1name='pft', long_name='', units='', &
+               interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_grainxf_to_grain_acc_patch)
+
+          call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_grain_acc', xtype=ncd_double,  &
+               dim1name='pft', long_name='', units='', &
+               interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_grain_acc_patch)
+
+          call restartvar(ncid=ncid, flag=flag, varname='matrix_ntransfer_retransn_to_grainst_acc', xtype=ncd_double,  &
+               dim1name='pft', long_name='', units='', &
+               interpinic_flag='interp', readvar=readvar, data=this%matrix_ntransfer_retransn_to_grainst_acc_patch)
+
+          call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_grain_acc', xtype=ncd_double,  &
+               dim1name='pft', long_name='', units='', &
+               interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_grain_acc_patch) 
+
+          call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_grainst_acc', xtype=ncd_double,  &
+               dim1name='pft', long_name='', units='', &
+               interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_grainst_acc_patch) 
+
+          call restartvar(ncid=ncid, flag=flag, varname='matrix_nturnover_grainxf_acc', xtype=ncd_double,  &
+               dim1name='pft', long_name='', units='', &
+               interpinic_flag='interp', readvar=readvar, data=this%matrix_nturnover_grainxf_acc_patch) 
+       end if
+       do k = 1, nrepr
+          data1dptr => this%reproductiven_xfer_patch(:,k)
+          varname = get_repr_rest_fname(k)//'n_xfer'
+          call restartvar(ncid=ncid, flag=flag,  varname=varname, &
+               xtype=ncd_double,  &
+               dim1name='pft',    &
+               long_name=get_repr_longname(k)//' N transfer', &
+               units='gN/m2', &
+               interpinic_flag='interp', readvar=readvar, data=data1dptr)
+       end do
 
        call restartvar(ncid=ncid, flag=flag, varname='cropseedn_deficit', xtype=ncd_double,  &
             dim1name='pft', long_name='pool for seeding new crop growth', units='gN/m2', &
@@ -717,18 +1793,18 @@ contains
        if (spinup_state <= 1 .and. restart_file_spinup_state == 2 ) then
           if ( masterproc ) write(iulog,*) ' CNRest: taking Dead wood N pools out of AD spinup mode'
           exit_spinup = .true.
-          if ( masterproc ) write(iulog, *) 'Multiplying stemn and crootn by 10 for exit spinup '
+          if ( masterproc ) write(iulog, *) 'Multiplying stemn and crootn by ', spinup_factor_deadwood, 'for exit spinup '
           do i = bounds%begp,bounds%endp
-             this%deadstemn_patch(i) = this%deadstemn_patch(i) * 10._r8
-             this%deadcrootn_patch(i) = this%deadcrootn_patch(i) * 10._r8
+             this%deadstemn_patch(i) = this%deadstemn_patch(i) * spinup_factor_deadwood
+             this%deadcrootn_patch(i) = this%deadcrootn_patch(i) * spinup_factor_deadwood
           end do
        else if (spinup_state == 2 .and. restart_file_spinup_state <= 1 ) then
           if ( masterproc ) write(iulog,*) ' CNRest: taking Dead wood N pools into AD spinup mode'
           enter_spinup = .true.
-          if ( masterproc ) write(iulog, *) 'Dividing stemn and crootn by 10 for enter spinup '
+          if ( masterproc ) write(iulog, *) 'Dividing stemn and crootn by ', spinup_factor_deadwood, 'for enter spinup '
           do i = bounds%begp,bounds%endp
-             this%deadstemn_patch(i) = this%deadstemn_patch(i) / 10._r8
-             this%deadcrootn_patch(i) = this%deadcrootn_patch(i) / 10._r8
+             this%deadstemn_patch(i) = this%deadstemn_patch(i) / spinup_factor_deadwood
+             this%deadcrootn_patch(i) = this%deadcrootn_patch(i) / spinup_factor_deadwood
           end do
        endif
 
@@ -742,65 +1818,118 @@ contains
           l = patch%landunit(p)
 
              if (patch%itype(p) == noveg) then
-                this%leafn_patch(p) = 0._r8
-                this%leafn_storage_patch(p) = 0._r8
+                this%leafn_patch(p)                           = 0._r8
+                this%leafn_storage_patch(p)                   = 0._r8
+                if(use_matrixcn)then
+                   this%matrix_cap_leafn_patch(p)             = 0._r8
+                   this%matrix_cap_leafn_storage_patch(p)     = 0._r8
+                end if
                 if (MM_Nuptake_opt .eqv. .true.) then   
-                   this%frootn_patch(p) = 0._r8            
-                   this%frootn_storage_patch(p) = 0._r8    
+                   this%frootn_patch(p)                       = 0._r8            
+                   this%frootn_storage_patch(p)               = 0._r8    
+                   if(use_matrixcn)then
+                      this%matrix_cap_frootn_patch(p)         = 0._r8            
+                      this%matrix_cap_frootn_storage_patch(p) = 0._r8    
+                   end if
                 end if 
              else
-                this%leafn_patch(p)         = leafc_patch(p)         / pftcon%leafcn(patch%itype(p))
-                this%leafn_storage_patch(p) = leafc_storage_patch(p) / pftcon%leafcn(patch%itype(p))
+                this%leafn_patch(p)                           = leafc_patch(p)         / this%leafcn_t_evolving_patch(p)
+                this%leafn_storage_patch(p)                   = leafc_storage_patch(p) / this%leafcn_t_evolving_patch(p)
+                if(use_matrixcn)then
+                   this%matrix_cap_leafn_patch(p)             = leafc_patch(p)         / this%leafcn_t_evolving_patch(p)
+                   this%matrix_cap_leafn_storage_patch(p)     = leafc_storage_patch(p) / this%leafcn_t_evolving_patch(p)
+                end if
                 if (MM_Nuptake_opt .eqv. .true.) then  
-                   this%frootn_patch(p) = frootc_patch(p) / pftcon%frootcn(patch%itype(p))           
-                   this%frootn_storage_patch(p) = frootc_storage_patch(p) / pftcon%frootcn(patch%itype(p))   
+                   this%frootn_patch(p)                       = frootc_patch(p) / pftcon%frootcn(patch%itype(p))           
+                   this%frootn_storage_patch(p)               = frootc_storage_patch(p) / pftcon%frootcn(patch%itype(p))   
+                   if(use_matrixcn)then
+                      this%matrix_cap_frootn_patch(p)         = frootc_patch(p) / pftcon%frootcn(patch%itype(p))           
+                      this%matrix_cap_frootn_storage_patch(p) = frootc_storage_patch(p) / pftcon%frootcn(patch%itype(p))   
+                   end if
                 end if 
              end if
    
-             this%leafn_xfer_patch(p)        = 0._r8
+             this%leafn_xfer_patch(p)                         = 0._r8
+             if(use_matrixcn)then
+                this%matrix_cap_leafn_xfer_patch(p)           = 0._r8
+             end if
 
-             this%leafn_storage_xfer_acc_patch(p)        = 0._r8
-             this%storage_ndemand_patch(p)   = 0._r8
+             this%leafn_storage_xfer_acc_patch(p)             = 0._r8
+             this%storage_ndemand_patch(p)                    = 0._r8
    
              if ( use_crop )then
-                this%grainn_patch(p)         = 0._r8
-                this%grainn_storage_patch(p) = 0._r8
-                this%grainn_xfer_patch(p)    = 0._r8
-                this%cropseedn_deficit_patch(p)  = 0._r8
+                this%reproductiven_patch(p,:)                 = 0._r8
+                this%reproductiven_storage_patch(p,:)         = 0._r8
+                this%reproductiven_xfer_patch(p,:)            = 0._r8
+                if(use_matrixcn)then
+                   this%matrix_cap_repron_patch(p)            = 0._r8
+                   this%matrix_cap_repron_storage_patch(p)    = 0._r8
+                   this%matrix_cap_repron_xfer_patch(p)       = 0._r8
+                end if
+                this%cropseedn_deficit_patch(p)               = 0._r8
              end if
              if (MM_Nuptake_opt .eqv. .false.) then  ! if not running in floating CN ratio option 
-                this%frootn_patch(p)            = 0._r8
-                this%frootn_storage_patch(p)    = 0._r8
+                this%frootn_patch(p)                          = 0._r8
+                this%frootn_storage_patch(p)                  = 0._r8
+                if(use_matrixcn)then
+                   this%matrix_cap_frootn_patch(p)            = 0._r8
+                   this%matrix_cap_frootn_storage_patch(p)    = 0._r8
+                end if
              end if 
-             this%frootn_xfer_patch(p)       = 0._r8
-             this%livestemn_patch(p)         = 0._r8
-             this%livestemn_storage_patch(p) = 0._r8
-             this%livestemn_xfer_patch(p)    = 0._r8
+             this%frootn_xfer_patch(p)                        = 0._r8
+             this%livestemn_patch(p)                          = 0._r8
+             this%livestemn_storage_patch(p)                  = 0._r8
+             this%livestemn_xfer_patch(p)                     = 0._r8
+             if(use_matrixcn)then
+                this%matrix_cap_frootn_xfer_patch(p)          = 0._r8
+                this%matrix_cap_livestemn_patch(p)            = 0._r8
+                this%matrix_cap_livestemn_storage_patch(p)    = 0._r8
+                this%matrix_cap_livestemn_xfer_patch(p)       = 0._r8
+             end if
    
              ! tree types need to be initialized with some stem mass so that
              ! roughness length is not zero in canopy flux calculation
    
              if (pftcon%woody(patch%itype(p)) == 1._r8) then
-                this%deadstemn_patch(p) = deadstemc_patch(p) / pftcon%deadwdcn(patch%itype(p))
+                this%deadstemn_patch(p)                       = deadstemc_patch(p) / pftcon%deadwdcn(patch%itype(p))
+                if(use_matrixcn)then
+                   this%matrix_cap_deadstemn_patch(p)         = deadstemc_patch(p) / pftcon%deadwdcn(patch%itype(p))
+                end if
              else
-                this%deadstemn_patch(p) = 0._r8
+                this%deadstemn_patch(p)                       = 0._r8
+                if(use_matrixcn)then
+                   this%matrix_cap_deadstemn_patch(p)         = 0._r8
+                end if
              end if
 
-             this%deadstemn_storage_patch(p)  = 0._r8
-             this%deadstemn_xfer_patch(p)     = 0._r8
-             this%livecrootn_patch(p)         = 0._r8
-             this%livecrootn_storage_patch(p) = 0._r8
-             this%livecrootn_xfer_patch(p)    = 0._r8
-             this%deadcrootn_patch(p)         = 0._r8
-             this%deadcrootn_storage_patch(p) = 0._r8
-             this%deadcrootn_xfer_patch(p)    = 0._r8
-             this%retransn_patch(p)           = 0._r8
-             this%npool_patch(p)              = 0._r8
-             this%ntrunc_patch(p)             = 0._r8
-             this%dispvegn_patch(p)           = 0._r8
-             this%storvegn_patch(p)           = 0._r8
-             this%totvegn_patch(p)            = 0._r8
-             this%totn_patch(p)               = 0._r8
+             this%deadstemn_storage_patch(p)                  = 0._r8
+             this%deadstemn_xfer_patch(p)                     = 0._r8
+             if(use_matrixcn)then
+                this%matrix_cap_deadstemn_storage_patch(p)    = 0._r8
+                this%matrix_cap_deadstemn_xfer_patch(p)       = 0._r8
+             end if
+
+             this%livecrootn_patch(p)                         = 0._r8
+             this%livecrootn_storage_patch(p)                 = 0._r8
+             this%livecrootn_xfer_patch(p)                    = 0._r8
+             this%deadcrootn_patch(p)                         = 0._r8
+             this%deadcrootn_storage_patch(p)                 = 0._r8
+             this%deadcrootn_xfer_patch(p)                    = 0._r8
+             if(use_matrixcn)then
+                this%matrix_cap_livecrootn_patch(p)          = 0._r8
+                this%matrix_cap_livecrootn_storage_patch(p)  = 0._r8
+                this%matrix_cap_livecrootn_xfer_patch(p)     = 0._r8
+                this%matrix_cap_deadcrootn_patch(p)          = 0._r8
+                this%matrix_cap_deadcrootn_storage_patch(p)  = 0._r8
+                this%matrix_cap_deadcrootn_xfer_patch(p)     = 0._r8
+             end if
+             this%retransn_patch(p)                          = 0._r8
+             this%npool_patch(p)                             = 0._r8
+             this%ntrunc_patch(p)                            = 0._r8
+             this%dispvegn_patch(p)                          = 0._r8
+             this%storvegn_patch(p)                          = 0._r8
+             this%totvegn_patch(p)                           = 0._r8
+             this%totn_patch(p)                              = 0._r8
 
              ! calculate totvegc explicitly so that it is available for the isotope 
              ! code on the first time step.
@@ -827,11 +1956,13 @@ contains
                            this%npool_patch(p)
 
              if ( use_crop )then
-                 this%totvegn_patch(p) =         &
-                              this%totvegn_patch(p)    + &
-                              this%grainn_patch(p)         + &
-                              this%grainn_storage_patch(p) + &
-                              this%grainn_xfer_patch(p)
+                do k = 1, nrepr
+                   this%totvegn_patch(p) =         &
+                        this%totvegn_patch(p)    + &
+                        this%reproductiven_patch(p,k)         + &
+                        this%reproductiven_storage_patch(p,k) + &
+                        this%reproductiven_xfer_patch(p,k)
+                end do
              end if
        end do
      end if
@@ -863,51 +1994,180 @@ contains
     do fi = 1,num_patch
        i = filter_patch(fi)
 
-       this%leafn_patch(i)              = value_patch
-       this%leafn_storage_patch(i)      = value_patch
-       this%leafn_xfer_patch(i)         = value_patch
-       this%leafn_storage_xfer_acc_patch(i) = value_patch
-       this%frootn_patch(i)             = value_patch
-       this%frootn_storage_patch(i)     = value_patch
-       this%frootn_xfer_patch(i)        = value_patch
-       this%livestemn_patch(i)          = value_patch
-       this%livestemn_storage_patch(i)  = value_patch
-       this%livestemn_xfer_patch(i)     = value_patch
-       this%deadstemn_patch(i)          = value_patch
-       this%deadstemn_storage_patch(i)  = value_patch
-       this%deadstemn_xfer_patch(i)     = value_patch
-       this%livecrootn_patch(i)         = value_patch
-       this%livecrootn_storage_patch(i) = value_patch
-       this%livecrootn_xfer_patch(i)    = value_patch
-       this%deadcrootn_patch(i)         = value_patch
-       this%deadcrootn_storage_patch(i) = value_patch
-       this%deadcrootn_xfer_patch(i)    = value_patch
-       this%retransn_patch(i)           = value_patch
-       this%npool_patch(i)              = value_patch
-       this%ntrunc_patch(i)             = value_patch
-       this%dispvegn_patch(i)           = value_patch
-       this%storvegn_patch(i)           = value_patch
-       this%totvegn_patch(i)            = value_patch
-       this%totn_patch(i)               = value_patch
+       this%leafcn_t_evolving_patch(i)                = value_patch
+       this%leafn_patch(i)                            = value_patch
+       this%leafn_storage_patch(i)                    = value_patch
+       this%leafn_xfer_patch(i)                       = value_patch
+       this%leafn_storage_xfer_acc_patch(i)           = value_patch
+       this%frootn_patch(i)                           = value_patch
+       this%frootn_storage_patch(i)                   = value_patch
+       this%frootn_xfer_patch(i)                      = value_patch
+       this%livestemn_patch(i)                        = value_patch
+       this%livestemn_storage_patch(i)                = value_patch
+       this%livestemn_xfer_patch(i)                   = value_patch
+       this%deadstemn_patch(i)                        = value_patch
+       this%deadstemn_storage_patch(i)                = value_patch
+       this%deadstemn_xfer_patch(i)                   = value_patch
+       this%livecrootn_patch(i)                       = value_patch
+       this%livecrootn_storage_patch(i)               = value_patch
+       this%livecrootn_xfer_patch(i)                  = value_patch
+       this%deadcrootn_patch(i)                       = value_patch
+       this%deadcrootn_storage_patch(i)               = value_patch
+       this%deadcrootn_xfer_patch(i)                  = value_patch
+       if(use_matrixcn)then
+          this%matrix_cap_leafn_patch(i)              = value_patch
+          this%matrix_cap_leafn_storage_patch(i)      = value_patch
+          this%matrix_cap_leafn_xfer_patch(i)         = value_patch
+          this%matrix_cap_frootn_patch(i)             = value_patch
+          this%matrix_cap_frootn_storage_patch(i)     = value_patch
+          this%matrix_cap_frootn_xfer_patch(i)        = value_patch
+          this%matrix_cap_livestemn_patch(i)          = value_patch
+          this%matrix_cap_livestemn_storage_patch(i)  = value_patch
+          this%matrix_cap_livestemn_xfer_patch(i)     = value_patch
+          this%matrix_cap_deadstemn_patch(i)          = value_patch
+          this%matrix_cap_deadstemn_storage_patch(i)  = value_patch
+          this%matrix_cap_deadstemn_xfer_patch(i)     = value_patch
+          this%matrix_cap_livecrootn_patch(i)         = value_patch
+          this%matrix_cap_livecrootn_storage_patch(i) = value_patch
+          this%matrix_cap_livecrootn_xfer_patch(i)    = value_patch
+          this%matrix_cap_deadcrootn_patch(i)         = value_patch
+          this%matrix_cap_deadcrootn_storage_patch(i) = value_patch
+          this%matrix_cap_deadcrootn_xfer_patch(i)    = value_patch
+
+          this%leafn0_patch(i)                        = value_patch
+          this%leafn0_storage_patch(i)                = value_patch
+          this%leafn0_xfer_patch(i)                   = value_patch
+          this%frootn0_patch(i)                       = value_patch
+          this%frootn0_storage_patch(i)               = value_patch
+          this%frootn0_xfer_patch(i)                  = value_patch
+          this%livestemn0_patch(i)                    = value_patch
+          this%livestemn0_storage_patch(i)            = value_patch
+          this%livestemn0_xfer_patch(i)               = value_patch
+          this%deadstemn0_patch(i)                    = value_patch
+          this%deadstemn0_storage_patch(i)            = value_patch
+          this%deadstemn0_xfer_patch(i)               = value_patch
+          this%livecrootn0_patch(i)                   = value_patch
+          this%livecrootn0_storage_patch(i)           = value_patch
+          this%livecrootn0_xfer_patch(i)              = value_patch
+          this%deadcrootn0_patch(i)                   = value_patch
+          this%deadcrootn0_storage_patch(i)           = value_patch
+          this%deadcrootn0_xfer_patch(i)              = value_patch
+          if ( use_crop )then
+             this%repron0_patch(i)                    = value_patch
+             this%repron0_storage_patch(i)            = value_patch
+             this%repron0_xfer_patch(i)               = value_patch
+          end if
+          this%retransn0_patch(i)                     = value_patch
+
+          this%matrix_nalloc_leaf_acc_patch(i)        = value_patch 
+          this%matrix_nalloc_leafst_acc_patch(i)      = value_patch
+          this%matrix_nalloc_froot_acc_patch(i)       = value_patch
+          this%matrix_nalloc_frootst_acc_patch(i)     = value_patch
+          this%matrix_nalloc_livestem_acc_patch(i)    = value_patch
+          this%matrix_nalloc_livestemst_acc_patch(i)  = value_patch
+          this%matrix_nalloc_deadstem_acc_patch(i)    = value_patch
+          this%matrix_nalloc_deadstemst_acc_patch(i)  = value_patch
+          this%matrix_nalloc_livecroot_acc_patch(i)   = value_patch
+          this%matrix_nalloc_livecrootst_acc_patch(i) = value_patch
+          this%matrix_nalloc_deadcroot_acc_patch(i)   = value_patch
+          this%matrix_nalloc_deadcrootst_acc_patch(i) = value_patch
+          this%matrix_nalloc_grain_acc_patch(i)       = value_patch
+          this%matrix_nalloc_grainst_acc_patch(i)     = value_patch
+
+          this%matrix_ntransfer_leafst_to_leafxf_acc_patch(i)            = value_patch
+          this%matrix_ntransfer_leafxf_to_leaf_acc_patch(i)              = value_patch
+          this%matrix_ntransfer_frootst_to_frootxf_acc_patch(i)          = value_patch
+          this%matrix_ntransfer_frootxf_to_froot_acc_patch(i)            = value_patch
+          this%matrix_ntransfer_livestemst_to_livestemxf_acc_patch(i)    = value_patch
+          this%matrix_ntransfer_livestemxf_to_livestem_acc_patch(i)      = value_patch
+          this%matrix_ntransfer_deadstemst_to_deadstemxf_acc_patch(i)    = value_patch
+          this%matrix_ntransfer_deadstemxf_to_deadstem_acc_patch(i)      = value_patch
+          this%matrix_ntransfer_livecrootst_to_livecrootxf_acc_patch(i)  = value_patch
+          this%matrix_ntransfer_livecrootxf_to_livecroot_acc_patch(i)    = value_patch
+          this%matrix_ntransfer_deadcrootst_to_deadcrootxf_acc_patch(i)  = value_patch
+          this%matrix_ntransfer_deadcrootxf_to_deadcroot_acc_patch(i)    = value_patch
+          if ( use_crop )then
+             this%matrix_ntransfer_grainst_to_grainxf_acc_patch(i)       = value_patch
+             this%matrix_ntransfer_grainxf_to_grain_acc_patch(i)         = value_patch
+          end if
+          this%matrix_ntransfer_livestem_to_deadstem_acc_patch(i)        = value_patch
+          this%matrix_ntransfer_livecroot_to_deadcroot_acc_patch(i)      = value_patch
+
+          this%matrix_ntransfer_retransn_to_leaf_acc_patch(i)            = value_patch
+          this%matrix_ntransfer_retransn_to_leafst_acc_patch(i)          = value_patch
+          this%matrix_ntransfer_retransn_to_froot_acc_patch(i)           = value_patch
+          this%matrix_ntransfer_retransn_to_frootst_acc_patch(i)         = value_patch
+          this%matrix_ntransfer_retransn_to_livestem_acc_patch(i)        = value_patch
+          this%matrix_ntransfer_retransn_to_livestemst_acc_patch(i)      = value_patch
+          this%matrix_ntransfer_retransn_to_deadstem_acc_patch(i)        = value_patch
+          this%matrix_ntransfer_retransn_to_deadstemst_acc_patch(i)      = value_patch
+          this%matrix_ntransfer_retransn_to_livecroot_acc_patch(i)       = value_patch
+          this%matrix_ntransfer_retransn_to_livecrootst_acc_patch(i)     = value_patch
+          this%matrix_ntransfer_retransn_to_deadcroot_acc_patch(i)       = value_patch
+          this%matrix_ntransfer_retransn_to_deadcrootst_acc_patch(i)     = value_patch
+          this%matrix_ntransfer_retransn_to_grain_acc_patch(i)           = value_patch
+          this%matrix_ntransfer_retransn_to_grainst_acc_patch(i)         = value_patch
+
+          this%matrix_ntransfer_leaf_to_retransn_acc_patch(i)            = value_patch
+          this%matrix_ntransfer_froot_to_retransn_acc_patch(i)           = value_patch
+          this%matrix_ntransfer_livestem_to_retransn_acc_patch(i)        = value_patch
+          this%matrix_ntransfer_livecroot_to_retransn_acc_patch(i)       = value_patch
+
+          this%matrix_nturnover_leaf_acc_patch(i)                        = value_patch 
+          this%matrix_nturnover_leafst_acc_patch(i)                      = value_patch 
+          this%matrix_nturnover_leafxf_acc_patch(i)                      = value_patch 
+          this%matrix_nturnover_froot_acc_patch(i)                       = value_patch 
+          this%matrix_nturnover_frootst_acc_patch(i)                     = value_patch 
+          this%matrix_nturnover_frootxf_acc_patch(i)                     = value_patch 
+          this%matrix_nturnover_livestem_acc_patch(i)                    = value_patch 
+          this%matrix_nturnover_livestemst_acc_patch(i)                  = value_patch 
+          this%matrix_nturnover_livestemxf_acc_patch(i)                  = value_patch 
+          this%matrix_nturnover_deadstem_acc_patch(i)                    = value_patch 
+          this%matrix_nturnover_deadstemst_acc_patch(i)                  = value_patch 
+          this%matrix_nturnover_deadstemxf_acc_patch(i)                  = value_patch 
+          this%matrix_nturnover_livecroot_acc_patch(i)                   = value_patch 
+          this%matrix_nturnover_livecrootst_acc_patch(i)                 = value_patch 
+          this%matrix_nturnover_livecrootxf_acc_patch(i)                 = value_patch 
+          this%matrix_nturnover_deadcroot_acc_patch(i)                   = value_patch 
+          this%matrix_nturnover_deadcrootst_acc_patch(i)                 = value_patch 
+          this%matrix_nturnover_deadcrootxf_acc_patch(i)                 = value_patch 
+          this%matrix_nturnover_retransn_acc_patch(i)                    = value_patch 
+          if ( use_crop )then
+             this%matrix_nturnover_grain_acc_patch(i)                    = value_patch 
+             this%matrix_nturnover_grainst_acc_patch(i)                  = value_patch 
+             this%matrix_nturnover_grainxf_acc_patch(i)                  = value_patch 
+          end if
+
+       end if
+       this%retransn_patch(i)                                            = value_patch
+       this%npool_patch(i)                                               = value_patch
+       this%ntrunc_patch(i)                                              = value_patch
+       this%dispvegn_patch(i)                                            = value_patch
+       this%storvegn_patch(i)                                            = value_patch
+       this%totvegn_patch(i)                                             = value_patch
+       this%totn_patch(i)                                                = value_patch
     end do
 
     if ( use_crop )then
        do fi = 1,num_patch
           i = filter_patch(fi)
-          this%grainn_patch(i)          = value_patch
-          this%grainn_storage_patch(i)  = value_patch
-          this%grainn_xfer_patch(i)     = value_patch   
-          this%cropseedn_deficit_patch(i)  = value_patch
+          this%cropseedn_deficit_patch(i)                                = value_patch
+       end do
+
+       do k = 1, nrepr
+          do fi = 1,num_patch
+             i = filter_patch(fi)
+             this%reproductiven_patch(i,k)          = value_patch
+             this%reproductiven_storage_patch(i,k)  = value_patch
+             this%reproductiven_xfer_patch(i,k)     = value_patch
+          end do
        end do
     end if
 
     do fi = 1,num_column
        i = filter_column(fi)
-
-       this%totecosysn_col(i) = value_column
-       this%totvegn_col(i)    = value_column
-       this%totn_p2c_col(i)   = value_column
-       this%totn_col(i)       = value_column
+       this%totvegn_col(i)                                               = value_column
+       this%totn_p2c_col(i)                                              = value_column
     end do
 
   end subroutine SetValues
@@ -936,24 +2196,20 @@ contains
   end subroutine ZeroDwt
 
   !-----------------------------------------------------------------------
-  subroutine Summary_nitrogenstate(this, bounds, num_allc, filter_allc, &
-       num_soilc, filter_soilc, num_soilp, filter_soilp,&
-       soilbiogeochem_nitrogenstate_inst)
+  subroutine Summary_nitrogenstate(this, bounds, num_soilc, filter_soilc, num_soilp, filter_soilp)
     !
     ! !USES:
     use subgridAveMod, only : p2c
-    use SoilBiogeochemNitrogenStateType, only : soilbiogeochem_nitrogenstate_type
+
     !
     ! !ARGUMENTS:
     class(cnveg_nitrogenstate_type)                      :: this
     type(bounds_type)                       , intent(in) :: bounds  
-    integer                                 , intent(in) :: num_allc        ! number of columns in allc filter
-    integer                                 , intent(in) :: filter_allc(:)  ! filter for all active columns
     integer                                 , intent(in) :: num_soilc       ! number of soil columns in filter
     integer                                 , intent(in) :: filter_soilc(:) ! filter for soil columns
     integer                                 , intent(in) :: num_soilp       ! number of soil patches in filter
     integer                                 , intent(in) :: filter_soilp(:) ! filter for soil patches
-    type(soilbiogeochem_nitrogenstate_type) , intent(in) :: soilbiogeochem_nitrogenstate_inst
+
     !
     ! !LOCAL VARIABLES:
     integer  :: c,p,j,k,l ! indices
@@ -996,14 +2252,19 @@ contains
             this%retransn_patch(p)
 
        if ( use_crop .and. patch%itype(p) >= npcropmin )then
-          this%dispvegn_patch(p) = &
-               this%dispvegn_patch(p) + &
-               this%grainn_patch(p)
+          do k = 1, nrepr
+             this%dispvegn_patch(p) = &
+                  this%dispvegn_patch(p) + &
+                  this%reproductiven_patch(p,k)
+
+             this%storvegn_patch(p) = &
+                  this%storvegn_patch(p) + &
+                  this%reproductiven_storage_patch(p,k)     + &
+                  this%reproductiven_xfer_patch(p,k)
+          end do
 
           this%storvegn_patch(p) = &
                this%storvegn_patch(p) + &
-               this%grainn_storage_patch(p)     + &
-               this%grainn_xfer_patch(p) + &
                this%cropseedn_deficit_patch(p)
        end if
 
@@ -1022,41 +2283,84 @@ contains
     ! --------------------------------------------
     ! column level summary
     ! --------------------------------------------
-
-    call p2c(bounds, num_soilc, filter_soilc, &
-         this%totvegn_patch(bounds%begp:bounds%endp), &
-         this%totvegn_col(bounds%begc:bounds%endc))
-
-    call p2c(bounds, num_soilc, filter_soilc, &
-         this%totn_patch(bounds%begp:bounds%endp), &
-         this%totn_p2c_col(bounds%begc:bounds%endc))
-
-    do fc = 1,num_allc
-       c = filter_allc(fc)
-
-       ! total ecosystem nitrogen, including veg (TOTECOSYSN)
-       this%totecosysn_col(c) =    &
-            soilbiogeochem_nitrogenstate_inst%cwdn_col(c)    + &
-            soilbiogeochem_nitrogenstate_inst%totlitn_col(c) + &
-            soilbiogeochem_nitrogenstate_inst%totsomn_col(c) + &
-            soilbiogeochem_nitrogenstate_inst%sminn_col(c)   + &
-            this%totvegn_col(c)                              
-
-       ! total column nitrogen, including patch (TOTCOLN)
-
-       this%totn_col(c) = this%totn_p2c_col(c)               + &
-            soilbiogeochem_nitrogenstate_inst%cwdn_col(c)    + &
-            soilbiogeochem_nitrogenstate_inst%totlitn_col(c) + &
-            soilbiogeochem_nitrogenstate_inst%totsomn_col(c) + &
-            soilbiogeochem_nitrogenstate_inst%sminn_col(c)   + &
-            soilbiogeochem_nitrogenstate_inst%ntrunc_col(c)
-
-    end do
-    
-    
-    
+    if(num_soilp>0)then
+       call p2c(bounds, num_soilc, filter_soilc, &
+            this%totvegn_patch(bounds%begp:bounds%endp), &
+            this%totvegn_col(bounds%begc:bounds%endc))
+       
+       call p2c(bounds, num_soilc, filter_soilc, &
+            this%totn_patch(bounds%begp:bounds%endp), &
+            this%totn_p2c_col(bounds%begc:bounds%endc))
+    end if
 
   end subroutine Summary_nitrogenstate
+
+  !-----------------------------------------------------------------------
+  subroutine ReadParams ( this, ncid )
+    !
+    ! !USES:
+    use paramUtilMod, only: readNcdioScalar
+
+    implicit none
+
+    ! !ARGUMENTS:
+    class(cnveg_nitrogenstate_type) :: this
+    type(file_desc_t), intent(inout) :: ncid  ! pio netCDF file id
+    !
+    ! !LOCAL VARIABLES:
+    !-----------------------------------------------------------------------
+
+    ! read in parameters
+
+    ! read in the scalar parameters
+
+    ! ppm CO2 for target leaf CN scaling (ppmv)
+    call readNcdioScalar(ncid, 'leafcn_co2_base', sourcefile, params_inst%leafcn_co2_base)
+    ! CO2 effects on target leaf CN scaling (unitless)
+    call readNcdioScalar(ncid, 'leafcn_co2_slope', sourcefile, params_inst%leafcn_co2_slope)
+
+  end subroutine ReadParams
+
+  !-----------------------------------------------------------------------
+  subroutine time_evolv_leafcn(this, bounds, num_bgc_vegp, filter_bgc_vegp, atm2lnd_inst)
+    !
+    ! AUTHOR: slevis
+    !
+    ! !DESCRIPTION:
+    ! Update time-evolving parameters
+    !
+    ! Calculate time evolving leafcn from co2_ppmv and three paramfile
+    ! parameters. Of the three parameters, leafcn_co2_slope is set to 0
+    ! (as of ctsm5.4) so leafcn_t_evolving_patch defaults to the values of
+    ! paramfile parameter leafcn
+    ! !USES:
+    use pftconMod, only : pftcon
+    use clm_time_manager, only : is_first_step
+    !
+    ! !ARGUMENTS:
+    class(cnveg_nitrogenstate_type) :: this
+    type(bounds_type), intent(in) :: bounds
+    integer, intent(in) :: num_bgc_vegp  ! number of veg patches in filter
+    integer, intent(in) :: filter_bgc_vegp(:)  ! filter for veg patches
+    type(atm2lnd_type), intent(in) :: atm2lnd_inst
+    !
+    ! !LOCAL VARIABLES:
+    integer :: g, c, p, fp  ! indices
+    real(r8) :: co2_ppmv  ! atm co2 concentration
+    !-----------------------------------------------------------------------
+
+    ! Loop to get leafcn_col
+    do fp = 1, num_bgc_vegp
+       p = filter_bgc_vegp(fp)
+       c = patch%column(p)
+       g = patch%gridcell(p)
+       co2_ppmv = 1.e6_r8 * atm2lnd_inst%forc_pco2_grc(g) / &
+                            atm2lnd_inst%forc_pbot_not_downscaled_grc(g)
+       this%leafcn_t_evolving_patch(p) = pftcon%leafcn(patch%itype(p)) + &
+          max(params_inst%leafcn_co2_slope * log(co2_ppmv / params_inst%leafcn_co2_base), 0._r8)
+    end do
+
+  end subroutine time_evolv_leafcn
 
   !-----------------------------------------------------------------------
   subroutine DynamicPatchAdjustments(this, bounds, &
@@ -1095,6 +2399,7 @@ contains
     !
     ! !LOCAL VARIABLES:
     integer :: begp, endp
+    integer :: k
 
     logical  :: old_weight_was_zero(bounds%begp:bounds%endp)
     logical  :: patch_grew(bounds%begp:bounds%endp)
@@ -1104,27 +2409,26 @@ contains
     real(r8) :: seed_leafn_storage_patch(bounds%begp:bounds%endp)
     real(r8) :: seed_leafn_xfer_patch(bounds%begp:bounds%endp)
     real(r8) :: seed_deadstemn_patch(bounds%begp:bounds%endp)
-
-    character(len=*), parameter :: subname = 'DynamicPatchAdjustments'
     !-----------------------------------------------------------------------
 
     begp = bounds%begp
     endp = bounds%endp
 
-    SHR_ASSERT_ALL((ubound(conv_nflux) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(wood_product_nflux) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(crop_product_nflux) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(dwt_frootn_to_litter) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(dwt_livecrootn_to_litter) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(dwt_deadcrootn_to_litter) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(dwt_leafn_seed) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(dwt_deadstemn_seed) == (/endp/)), errMsg(sourcefile, __LINE__))
+    SHR_ASSERT_ALL_FL((ubound(conv_nflux) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(wood_product_nflux) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(crop_product_nflux) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(dwt_frootn_to_litter) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(dwt_livecrootn_to_litter) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(dwt_deadcrootn_to_litter) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(dwt_leafn_seed) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(dwt_deadstemn_seed) == (/endp/)), sourcefile, __LINE__)
 
     old_weight_was_zero = patch_state_updater%old_weight_was_zero(bounds)
     patch_grew = patch_state_updater%patch_grew(bounds)
 
     call ComputeSeedAmounts(bounds, &
          num_soilp_with_inactive, filter_soilp_with_inactive, &
+         leafcn_t_evolving = this%leafcn_t_evolving_patch(begp:endp), &
          species = CN_SPECIES_N, &
          leafc_seed = leafc_seed, &
          deadstemc_seed = deadstemc_seed, &
@@ -1240,17 +2544,23 @@ contains
          flux_out_grc_area = conv_nflux(begp:endp))
 
     if (use_crop) then
-       call update_patch_state( &
-            var = this%grainn_patch(begp:endp), &
-            flux_out_grc_area = crop_product_nflux(begp:endp))
+       do k = 1, nrepr
+          call update_patch_state( &
+               var = this%reproductiven_patch(begp:endp, k), &
+               flux_out_grc_area = crop_product_nflux(begp:endp))
+       end do
 
-       call update_patch_state( &
-            var = this%grainn_storage_patch(begp:endp), &
-            flux_out_grc_area = conv_nflux(begp:endp))
+       do k = 1, nrepr
+          call update_patch_state( &
+               var = this%reproductiven_storage_patch(begp:endp, k), &
+               flux_out_grc_area = conv_nflux(begp:endp))
+       end do
 
-       call update_patch_state( &
-            var = this%grainn_xfer_patch(begp:endp), &
-            flux_out_grc_area = conv_nflux(begp:endp))
+       do k = 1, nrepr
+          call update_patch_state( &
+               var = this%reproductiven_xfer_patch(begp:endp, k), &
+               flux_out_grc_area = conv_nflux(begp:endp))
+       end do
 
        if (use_crop) then
           ! This is a negative pool. So any deficit that we haven't repaid gets sucked out

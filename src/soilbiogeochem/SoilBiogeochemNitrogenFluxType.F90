@@ -3,16 +3,17 @@ module SoilBiogeochemNitrogenFluxType
   use shr_kind_mod                       , only : r8 => shr_kind_r8
   use shr_infnan_mod                     , only : nan => shr_infnan_nan, assignment(=)
   use shr_log_mod                        , only : errMsg => shr_log_errMsg
-  use clm_varpar                         , only : ndecomp_cascade_transitions, ndecomp_pools
-  use clm_varpar                         , only : nlevdecomp_full, nlevdecomp
+  use clm_varpar                         , only : ndecomp_cascade_transitions, ndecomp_pools, ndecomp_cascade_outtransitions
+  use clm_varpar                         , only : nlevdecomp_full, nlevdecomp, ndecomp_pools_vr
   use clm_varcon                         , only : spval, ispval, dzsoi_decomp
   use decompMod                          , only : bounds_type
-  use clm_varctl                         , only : use_nitrif_denitrif, use_vertsoilc, use_crop
+  use clm_varctl                         , only : use_nitrif_denitrif, use_crop, use_fan, use_fates
   use CNSharedParamsMod                  , only : use_fun
-  use SoilBiogeochemDecompCascadeConType , only : decomp_cascade_con
+  use SoilBiogeochemDecompCascadeConType , only : decomp_cascade_con, use_soil_matrixcn
   use abortutils                         , only : endrun
   use LandunitType                       , only : lun                
-  use ColumnType                         , only : col                
+  use ColumnType                         , only : col
+  use SparseMatrixMultiplyMod            , only : sparse_matrix_type, diag_matrix_type, vector_type
   ! 
   ! !PUBLIC TYPES:
   implicit none
@@ -26,6 +27,79 @@ module SoilBiogeochemNitrogenFluxType
      real(r8), pointer :: ffix_to_sminn_col                         (:)     ! col free living N fixation to soil mineral N (gN/m2/s)  
      real(r8), pointer :: fert_to_sminn_col                         (:)     ! col fertilizer N to soil mineral N (gN/m2/s)
      real(r8), pointer :: soyfixn_to_sminn_col                      (:)     ! col soybean fixation to soil mineral N (gN/m2/s)
+ 
+     ! FAN fluxes
+     real(r8), pointer :: manure_tan_appl_col                       (:)   ! Manure TAN applied on soil (gN/m2/s)
+     real(r8), pointer :: manure_n_appl_col                         (:)   ! Manure N (TAN+organic) applied on soil (gN/m2/s)
+     real(r8), pointer :: manure_n_grz_col                          (:)   ! Manure N from grazing animals (gN/m2/s)
+     real(r8), pointer :: manure_n_mix_col                          (:)   ! Manure N from produced in mixed systems (gN/m2/s)
+     real(r8), pointer :: manure_n_barns_col                        (:)   ! Manure N from produced in animal housings (gN/m2/s)
+     real(r8), pointer :: fert_n_appl_col                           (:)   ! Fertilizer N  applied on soil (gN/m2/s)
+     real(r8), pointer :: otherfert_n_appl_col                      (:)   ! Non-urea fertilizer N  applied on soil (gN/m2/s)
+     real(r8), pointer :: manure_n_transf_col                       (:)   ! Manure N removed from the crop column (into the natural veg. column in the gcell) 
+     
+     real(r8), pointer :: nh3_barns_col                              (:)   ! NH3 emission from animal housings (gN/m2/s
+     real(r8), pointer :: nh3_stores_col                             (:)   ! NH3 emission from manure storage, (gN/m2/s
+     real(r8), pointer :: nh3_grz_col                                (:)   ! NH3 emission from manure on pastures, (gN/m2/s
+     real(r8), pointer :: nh3_manure_app_col                         (:)   ! NH3 emission from manure applied on crops and grasslands, (gN/m2/s
+     real(r8), pointer :: nh3_fert_col                               (:)   ! NH3 emission from fertilizers applied on crops and grasslands, (gN/m2/s
+     real(r8), pointer :: nh3_otherfert_col                          (:)   ! NH3 emission from non-urea fertilizers applied on crops and grasslands, (gN/m2/s
+     real(r8), pointer :: manure_no3_to_soil_col                     (:)   ! Nitrification flux from manure (gN/m2/s)  
+     real(r8), pointer :: fert_no3_to_soil_col                       (:)   ! Nitrification flux from fertilizer (gN/m2/s)
+     real(r8), pointer :: manure_nh4_to_soil_col                     (:)   ! NH4 flux to soil mineral N pools from manure (gN/m2/s)
+     real(r8), pointer :: fert_nh4_to_soil_col                       (:)   ! NH4 flux to soil mineral N pools from fertilizer (gN/m2/s)
+     real(r8), pointer :: manure_nh4_runoff_col                      (:)   ! NH4 runoff flux from manure, gN/m2/s
+     real(r8), pointer :: fert_nh4_runoff_col                        (:)   ! NH4 runoff flux from fertilizer, gN/m2/s
+
+     real(r8), pointer :: nh3_total_col                              (:)   ! Total NH3 emission, gN/m2/s
+     real(r8), pointer :: fan_totnout_col                            (:)   ! Total input N into FAN pools, gN/m2/s
+     real(r8), pointer :: fan_totnin_col                             (:)   ! Total output N from FAN pools, gN/m2/s
+
+     real(r8), pointer :: manure_n_to_sminn_col                      (:)   ! Manure N from FAN pools to soil mineral pools, gN/m2/s
+     real(r8), pointer :: synthfert_n_to_sminn_col                   (:)   ! Fertilizer N from FAN pools to soil mineral pools, gN/m2/s
+     real(r8), pointer :: manure_n_total_col                         (:)   ! Total manure N produced, gN/m2/s
+   
+     real(r8), pointer :: nitrate_n_to_sminn_col                     (:)   ! Nitrate N from FANv3 to soil no3 pools, gN/m2/s 
+
+     real(r8), pointer :: nox_nitrify_grz_col                        (:)   ! NOx emission from nitrification of manure on pastures, gN/m2/s
+     real(r8), pointer :: n2o_nitrify_grz_col                        (:)   ! N2O emission from nitrification of manure on pastures, gN/m2/s
+     real(r8), pointer :: n2_denitrify_grz_col                       (:)   ! N2 emission from denitrification of manure on pastures, gN/m2/s
+     real(r8), pointer :: nox_denitrify_grz_col                      (:)   ! NOx emission from denitrification of manure on pastures, gN/m2/s
+     real(r8), pointer :: n2o_denitrify_grz_col                      (:)   ! N2O emission from denitrification of manure on pastures, gN/m2/s  
+ 
+     real(r8), pointer :: nox_nitrify_app_col                        (:)   ! NOx emission from nitrification of manure in slurry, gN/m2/s
+     real(r8), pointer :: n2o_nitrify_app_col                        (:)   ! N2O emission from nitrification of manure in slurry, gN/m2/s
+     real(r8), pointer :: n2_denitrify_app_col                       (:)   ! N2 emission from denitrification of manure in slurry, gN/m2/s
+     real(r8), pointer :: nox_denitrify_app_col                      (:)   ! NOx emission from denitrification of manure in slurry, gN/m2/s
+     real(r8), pointer :: n2o_denitrify_app_col                      (:)   ! N2O emission from denitrification of manure in slurry, gN/m2/s
+ 
+     real(r8), pointer :: nox_nitrify_fert_col                       (:)   ! NOx emission from nitrification of fertilizers (urea), gN/m2/s
+     real(r8), pointer :: n2o_nitrify_fert_col                       (:)   ! N2O emission from nitrification of fertilizers (urea), gN/m2/s
+     real(r8), pointer :: n2_denitrify_fert_col                      (:)   ! N2 emission from denitrification of fertilizers (urea), gN/m2/s
+     real(r8), pointer :: nox_denitrify_fert_col                     (:)   ! NOx emission from denitrification of fertilizers (urea), gN/m2/s
+     real(r8), pointer :: n2o_denitrify_fert_col                     (:)   ! N2O emission from denitrification of fertilizers (urea), gN/m2/s
+ 
+     real(r8), pointer :: nox_nitrify_otherfert_col                  (:)   ! NOx emission from nitrification of non-urea fertilizers, gN/m2/s
+     real(r8), pointer :: n2o_nitrify_otherfert_col                  (:)   ! N2O emission from nitrification of non-urea fertilizers, gN/m2/s
+     real(r8), pointer :: n2_denitrify_otherfert_col                 (:)   ! N2 emission from denitrification of non-urea fertilizers, gN/m2/s
+     real(r8), pointer :: nox_denitrify_otherfert_col                (:)   ! NOx emission from denitrification of non-urea fertilizers, gN/m2/s
+     real(r8), pointer :: n2o_denitrify_otherfert_col                (:)   ! N2O emission from denitrification of non-urea fertilizers, gN/m2/s 
+
+     real(r8), pointer :: manure_nitrate_runoff_col                  (:)   ! Nitrate runoff flux from manure, gN/m2/s
+     real(r8), pointer :: fert_nitrate_runoff_col                    (:)   ! Nitrate runoff flux from fertilizers, gN/m2/s
+     real(r8), pointer :: manure_nitrate_to_soil_col                 (:)   ! Nitrate flux to deep soil layer, gN/m2/s
+     real(r8), pointer :: fert_nitrate_to_soil_col                   (:)   ! Nitrate flux to deep soil layer, gN/m2/s
+     real(r8), pointer :: canopy_to_soil_col                         (:)   ! NOx captured by Canopy return to NH4+ pool, gN/m2/s 
+     real(r8), pointer :: nh4_upward_diffusion_col                   (:)   ! NH4 upward diffusion from CLM to FAN, gN/m2/s
+
+     real(r8), pointer :: nox_nitrify_total_col                      (:)   ! Total NOx emission from nitrification, gN/m2/s
+     real(r8), pointer :: nox_denitrify_total_col                    (:)   ! Total NOx emission from denitrification, gN/m2/s
+     real(r8), pointer :: n2o_nitrify_total_col                      (:)   ! Total N2O emission from nitrification, gN/m2/s
+     real(r8), pointer :: n2o_denitrify_total_col                    (:)   ! Total N2O emission from denitrification, gN/m2/s
+
+     real(r8), pointer :: nox_total_col                              (:)   ! Total NOx emission from soil, gN/m2/s
+     real(r8), pointer :: n2o_total_col                              (:)   ! Total N2O emission from soil, gN/m2/s
+     real(r8), pointer :: n2_total_col                               (:)   ! Total N2 emission from soil, gN/ms/s
 
      ! decomposition fluxes
      real(r8), pointer :: decomp_cascade_ntransfer_vr_col           (:,:,:) ! col vert-res transfer of N from donor to receiver pool along decomp. cascade (gN/m3/s)
@@ -65,6 +139,15 @@ module SoilBiogeochemNitrogenFluxType
      real(r8), pointer :: f_n2o_denit_col                           (:)     ! col flux of N2o from denitrification [gN/m^2/s]
      real(r8), pointer :: f_n2o_nit_vr_col                          (:,:)   ! col flux of N2o from nitrification [gN/m^3/s]
      real(r8), pointer :: f_n2o_nit_col                             (:)     ! col flux of N2o from nitrification [gN/m^2/s]
+     real(r8), pointer :: f_nox_denit_vr_col                        (:,:)   ! col flux of N2o from denitrification [gN/m^3/s]
+     real(r8), pointer :: f_nox_denit_col                           (:)     ! col flux of N2o from denitrification [gN/m^2/s]
+     real(r8), pointer :: f_nox_nit_vr_col                          (:,:)   ! col flux of N2o from nitrification [gN/m^3/s]
+     real(r8), pointer :: f_nox_nit_col                             (:)     ! col flux of N2o from nitrification [gN/m^2/s]
+     real(r8), pointer :: f_n2_denit_vr_col                         (:,:)   ! col flux of N2 from denitrification [gN/m^3/s]
+     real(r8), pointer :: f_n2_denit_col                            (:)     ! col flux of N2 from denitrification [gN/m^2/s]
+
+     real(r8), pointer :: f_canopy_to_soil_vr_col                   (:,:)   ! col flux of NOx goes back to soil NH4+ pool [gN/m3/s]
+     real(r8), pointer :: f_canopy_to_soil_col                      (:)     ! col flux of NOx goes back to soil NH4+ pool [gN/m2/s]
 
      ! immobilization / uptake fluxes
      real(r8), pointer :: actual_immob_no3_vr_col                   (:,:)   ! col vertically-resolved actual immobilization of NO3 (gN/m3/s)
@@ -98,6 +181,9 @@ module SoilBiogeochemNitrogenFluxType
      real(r8), pointer :: ratio_no3_co2_col                         (:,:)
      real(r8), pointer :: soil_co2_prod_col                         (:,:)
      real(r8), pointer :: fr_WFPS_col                               (:,:)
+     real(r8), pointer :: fd_WFPS_col                               (:,:)
+     real(r8), pointer :: ratio_nox_n2o_col                         (:,:)
+     real(r8), pointer :: nitrif_lost_as_n2o_col                    (:,:)   ! fraction os nitrified N lost as N2O (unitless)
 
      real(r8), pointer :: r_psi_col                                 (:,:)
      real(r8), pointer :: anaerobic_frac_col                        (:,:)
@@ -126,11 +212,24 @@ module SoilBiogeochemNitrogenFluxType
      ! all n pools involved in decomposition
      real(r8), pointer :: decomp_npools_sourcesink_col              (:,:,:) ! col (gN/m3) change in decomposing n pools 
                                                                             ! (sum of all additions and subtractions from stateupdate1).  
-          real(r8), pointer :: sminn_to_plant_fun_vr_col                 (:,:)   ! col total layer soil N uptake of FUN  (gN/m2/s)
+     real(r8), pointer :: sminn_to_plant_fun_vr_col                 (:,:)   ! col total layer soil N uptake of FUN  (gN/m2/s)
+     real(r8), pointer :: fates_litter_flux                         (:)     ! (gN/m2/s) A summary of the total litter
+                                                                            ! flux passed in from FATES.
+                                                                            ! This is a diagnostic for balance checks only
+     ! track tradiagonal matrix  
+     type(sparse_matrix_type)     :: AKsoiln           ! A*K for N transfers between pools
+     type(sparse_matrix_type)     :: AKallsoiln        ! (A*K+V-Kfire) for soil N cycle
+     integer                      :: NE_AKallsoiln     ! Number of non-zero entries in AKallsoiln. Automatically generated by functions SPMP_*
+     integer,pointer,dimension(:) :: RI_AKallsoiln     ! Row numbers of entries in AKallsoiln. Automatically generated by functions in SPMP_*
+     integer,pointer,dimension(:) :: CI_AKallsoiln     ! Column numbers of entries in AKallsoiln, Automatically generated by functions in SPMP_*
+     integer,pointer,dimension(:) :: RI_na             ! Row numbers of all entries from AKsoiln. Automatically generated by SetValueA
+     integer,pointer,dimension(:) :: CI_na             ! Column numbers of all entries from AKsoiln. Automatically generated by SetValueA
+     type(diag_matrix_type)       :: Ksoiln            ! N turnover rate in different soil pools and layers
+     type(vector_type)            :: matrix_Ninput     ! N input to different soil compartments (pools and layers) (gN/m3/step)
+     
    contains
 
      procedure , public  :: Init   
-     procedure , public  :: Restart
      procedure , public  :: SetValues
      procedure , public  :: Summary
      procedure , private :: InitAllocate 
@@ -168,17 +267,90 @@ contains
     type(bounds_type) , intent(in) :: bounds  
     !
     ! !LOCAL VARIABLES:
-    integer           :: begc,endc
-!   integer           :: begp,endp
+    integer           :: begc,endc,Ntrans,Ntrans_diag
     !------------------------------------------------------------------------
 
     begc = bounds%begc; endc = bounds%endc
-!   begp = bounds%begp; endp = bounds%endp
     allocate(this%ndep_to_sminn_col                 (begc:endc))                   ; this%ndep_to_sminn_col          (:)   = nan
     allocate(this%nfix_to_sminn_col                 (begc:endc))                   ; this%nfix_to_sminn_col          (:)   = nan
     allocate(this%ffix_to_sminn_col                 (begc:endc))                   ; this%ffix_to_sminn_col          (:)   = nan
     allocate(this%fert_to_sminn_col                 (begc:endc))                   ; this%fert_to_sminn_col          (:)   = nan
     allocate(this%soyfixn_to_sminn_col              (begc:endc))                   ; this%soyfixn_to_sminn_col       (:)   = nan
+    allocate(this%nitrate_n_to_sminn_col            (begc:endc))                   ; this%nitrate_n_to_sminn_col     (:)   = nan   
+ 
+    if (use_fan) then
+       allocate(this%manure_tan_appl_col               (begc:endc))                   ; this%manure_tan_appl_col           (:)   = spval
+       allocate(this%manure_n_appl_col                 (begc:endc))                   ; this%manure_n_appl_col             (:)   = spval
+       allocate(this%manure_n_grz_col                  (begc:endc))                   ; this%manure_n_grz_col              (:)   = spval
+       allocate(this%manure_n_mix_col                  (begc:endc))                   ; this%manure_n_mix_col              (:)   = spval
+       allocate(this%manure_n_barns_col                (begc:endc))                   ; this%manure_n_barns_col            (:)   = spval
+       allocate(this%fert_n_appl_col                (begc:endc))                   ; this%fert_n_appl_col            (:)   = spval
+       allocate(this%otherfert_n_appl_col           (begc:endc))                   ; this%otherfert_n_appl_col       (:)   = spval
+       allocate(this%manure_n_transf_col            (begc:endc))                   ; this%manure_n_transf_col        (:)   = spval
+     
+       allocate(this%nh3_barns_col                  (begc:endc))                   ; this%nh3_barns_col              (:)   = spval
+       allocate(this%nh3_stores_col                 (begc:endc))                   ; this%nh3_stores_col             (:)   = spval
+       allocate(this%nh3_grz_col                    (begc:endc))                   ; this%nh3_grz_col                (:)   = spval
+       allocate(this%nh3_manure_app_col             (begc:endc))                   ; this%nh3_manure_app_col         (:)   = spval
+       allocate(this%nh3_fert_col                   (begc:endc))                   ; this%nh3_fert_col               (:)   = spval
+       allocate(this%nh3_otherfert_col              (begc:endc))                   ; this%nh3_otherfert_col          (:)   = spval
+       allocate(this%nh3_total_col                  (begc:endc))                   ; this%nh3_total_col              (:)   = spval
+
+       allocate(this%manure_no3_to_soil_col         (begc:endc))                   ; this%manure_no3_to_soil_col     (:)   = spval
+       allocate(this%fert_no3_to_soil_col           (begc:endc))                   ; this%fert_no3_to_soil_col       (:)   = spval
+       allocate(this%manure_nh4_to_soil_col         (begc:endc))                   ; this%manure_nh4_to_soil_col     (:)   = spval
+       allocate(this%fert_nh4_to_soil_col           (begc:endc))                   ; this%fert_nh4_to_soil_col       (:)   = spval
+       allocate(this%manure_nh4_runoff_col          (begc:endc))                   ; this%manure_nh4_runoff_col      (:)   = spval
+       allocate(this%fert_nh4_runoff_col            (begc:endc))                   ; this%fert_nh4_runoff_col        (:)   = spval
+
+       allocate(this%manure_n_to_sminn_col          (begc:endc))                   ; this%manure_n_to_sminn_col      (:)   = spval
+       allocate(this%synthfert_n_to_sminn_col       (begc:endc))                   ; this%synthfert_n_to_sminn_col   (:)   = spval
+       allocate(this%manure_n_total_col             (begc:endc))                   ; this%manure_n_total_col         (:)   = spval
+
+       allocate(this%nox_nitrify_grz_col            (begc:endc))                   ; this%nox_nitrify_grz_col        (:)   = spval
+       allocate(this%n2o_nitrify_grz_col            (begc:endc))                   ; this%n2o_nitrify_grz_col        (:)   = spval
+       allocate(this%n2_denitrify_grz_col           (begc:endc))                   ; this%n2_denitrify_grz_col       (:)   = spval
+       allocate(this%nox_denitrify_grz_col          (begc:endc))                   ; this%nox_denitrify_grz_col      (:)   = spval
+       allocate(this%n2o_denitrify_grz_col          (begc:endc))                   ; this%n2o_denitrify_grz_col      (:)   = spval
+
+       allocate(this%nox_nitrify_app_col            (begc:endc))                   ; this%nox_nitrify_app_col        (:)   = spval
+       allocate(this%n2o_nitrify_app_col            (begc:endc))                   ; this%n2o_nitrify_app_col        (:)   = spval
+       allocate(this%n2_denitrify_app_col           (begc:endc))                   ; this%n2_denitrify_app_col       (:)   = spval
+       allocate(this%nox_denitrify_app_col          (begc:endc))                   ; this%nox_denitrify_app_col      (:)   = spval
+       allocate(this%n2o_denitrify_app_col          (begc:endc))                   ; this%n2o_denitrify_app_col      (:)   = spval
+
+       allocate(this%nox_nitrify_fert_col           (begc:endc))                   ; this%nox_nitrify_fert_col       (:)   = spval
+       allocate(this%n2o_nitrify_fert_col           (begc:endc))                   ; this%n2o_nitrify_fert_col       (:)   = spval
+       allocate(this%n2_denitrify_fert_col          (begc:endc))                   ; this%n2_denitrify_fert_col      (:)   = spval
+       allocate(this%nox_denitrify_fert_col         (begc:endc))                   ; this%nox_denitrify_fert_col     (:)   = spval
+       allocate(this%n2o_denitrify_fert_col         (begc:endc))                   ; this%n2o_denitrify_fert_col     (:)   = spval
+
+       allocate(this%nox_nitrify_otherfert_col      (begc:endc))                   ; this%nox_nitrify_otherfert_col   (:)   = spval
+       allocate(this%n2o_nitrify_otherfert_col      (begc:endc))                   ; this%n2o_nitrify_otherfert_col   (:)   = spval
+       allocate(this%n2_denitrify_otherfert_col     (begc:endc))                   ; this%n2_denitrify_otherfert_col  (:)   = spval
+       allocate(this%nox_denitrify_otherfert_col    (begc:endc))                   ; this%nox_denitrify_otherfert_col (:)   = spval
+       allocate(this%n2o_denitrify_otherfert_col    (begc:endc))                   ; this%n2o_denitrify_otherfert_col (:)   = spval
+
+       allocate(this%manure_nitrate_runoff_col      (begc:endc))                   ; this%manure_nitrate_runoff_col  (:)   = spval
+       allocate(this%fert_nitrate_runoff_col        (begc:endc))                   ; this%fert_nitrate_runoff_col    (:)   = spval
+       allocate(this%manure_nitrate_to_soil_col     (begc:endc))                   ; this%manure_nitrate_to_soil_col (:)   = spval
+       allocate(this%fert_nitrate_to_soil_col       (begc:endc))                   ; this%fert_nitrate_to_soil_col   (:)   = spval
+       allocate(this%canopy_to_soil_col             (begc:endc))                   ; this%canopy_to_soil_col         (:)   = spval
+
+       allocate(this%nox_nitrify_total_col          (begc:endc))                   ; this%nox_nitrify_total_col      (:)   = spval
+       allocate(this%nox_denitrify_total_col        (begc:endc))                   ; this%nox_denitrify_total_col    (:)   = spval
+       allocate(this%n2o_nitrify_total_col          (begc:endc))                   ; this%n2o_nitrify_total_col      (:)   = spval
+       allocate(this%n2o_denitrify_total_col        (begc:endc))                   ; this%n2o_denitrify_total_col    (:)   = spval
+
+       allocate(this%nox_total_col                  (begc:endc))                   ; this%nox_total_col              (:)   = spval
+       allocate(this%n2o_total_col                  (begc:endc))                   ; this%n2o_total_col              (:)   = spval
+       allocate(this%n2_total_col                   (begc:endc))                   ; this%n2_total_col               (:)   = spval
+    end if
+    ! Allocate the FAN summary fluxes even if FAN is off and set them to 0.
+    allocate(this%fan_totnin_col                    (begc:endc))                   ; this%fan_totnin_col             (:)   = spval
+    allocate(this%fan_totnout_col                   (begc:endc))                   ; this%fan_totnout_col            (:)   = spval
+    allocate(this%nh4_upward_diffusion_col          (begc:endc))                   ; this%nh4_upward_diffusion_col   (:)   = spval
+ 
     allocate(this%sminn_to_plant_col                (begc:endc))                   ; this%sminn_to_plant_col         (:)   = nan
     allocate(this%potential_immob_col               (begc:endc))                   ; this%potential_immob_col        (:)   = nan
     allocate(this%actual_immob_col                  (begc:endc))                   ; this%actual_immob_col           (:)   = nan
@@ -223,7 +395,15 @@ contains
     allocate(this%f_n2o_denit_vr_col                (begc:endc,1:nlevdecomp_full)) ; this%f_n2o_denit_vr_col         (:,:) = nan
     allocate(this%f_n2o_nit_col                     (begc:endc))                   ; this%f_n2o_nit_col              (:)   = nan
     allocate(this%f_n2o_nit_vr_col                  (begc:endc,1:nlevdecomp_full)) ; this%f_n2o_nit_vr_col           (:,:) = nan
-
+    allocate(this%f_nox_denit_col                   (begc:endc))                   ; this%f_nox_denit_col            (:)   = nan
+    allocate(this%f_nox_denit_vr_col                (begc:endc,1:nlevdecomp_full)) ; this%f_nox_denit_vr_col         (:,:) = nan
+    allocate(this%f_nox_nit_col                     (begc:endc))                   ; this%f_nox_nit_col              (:)   = nan
+    allocate(this%f_nox_nit_vr_col                  (begc:endc,1:nlevdecomp_full)) ; this%f_nox_nit_vr_col           (:,:) = nan
+    allocate(this%f_n2_denit_col                    (begc:endc))                   ; this%f_n2_denit_col             (:)   = nan
+    allocate(this%f_n2_denit_vr_col                 (begc:endc,1:nlevdecomp_full)) ; this%f_n2_denit_vr_col          (:,:) = nan
+    allocate(this%f_canopy_to_soil_col              (begc:endc))                   ; this%f_canopy_to_soil_col       (:)   = nan
+    allocate(this%f_canopy_to_soil_vr_col           (begc:endc,1:nlevdecomp_full)) ; this%f_canopy_to_soil_vr_col    (:,:) = nan
+ 
     allocate(this%smin_no3_massdens_vr_col          (begc:endc,1:nlevdecomp_full)) ; this%smin_no3_massdens_vr_col   (:,:) = nan
     allocate(this%soil_bulkdensity_col              (begc:endc,1:nlevdecomp_full)) ; this%soil_bulkdensity_col       (:,:) = nan
     allocate(this%k_nitr_t_vr_col                   (begc:endc,1:nlevdecomp_full)) ; this%k_nitr_t_vr_col            (:,:) = nan
@@ -237,12 +417,14 @@ contains
     allocate(this%ratio_no3_co2_col                 (begc:endc,1:nlevdecomp_full)) ; this%ratio_no3_co2_col          (:,:) = spval
     allocate(this%soil_co2_prod_col                 (begc:endc,1:nlevdecomp_full)) ; this%soil_co2_prod_col          (:,:) = nan
     allocate(this%fr_WFPS_col                       (begc:endc,1:nlevdecomp_full)) ; this%fr_WFPS_col                (:,:) = spval
+    allocate(this%fd_WFPS_col                       (begc:endc,1:nlevdecomp_full)) ; this%fd_WFPS_col                (:,:) = spval
+    allocate(this%ratio_nox_n2o_col                 (begc:endc,1:nlevdecomp_full)) ; this%ratio_nox_n2o_col          (:,:) = spval     
+    allocate(this%nitrif_lost_as_n2o_col            (begc:endc,1:nlevdecomp_full)) ; this%nitrif_lost_as_n2o_col     (:,:) = spval
 
     allocate(this%fmax_denit_carbonsubstrate_vr_col (begc:endc,1:nlevdecomp_full)) ; 
     this%fmax_denit_carbonsubstrate_vr_col (:,:) = nan
     allocate(this%fmax_denit_nitrate_vr_col         (begc:endc,1:nlevdecomp_full)) ; 
     this%fmax_denit_nitrate_vr_col         (:,:) = nan
-
     allocate(this%decomp_cascade_ntransfer_vr_col   (begc:endc,1:nlevdecomp_full,1:ndecomp_cascade_transitions ))
     allocate(this%decomp_cascade_sminn_flux_vr_col  (begc:endc,1:nlevdecomp_full,1:ndecomp_cascade_transitions ))
     allocate(this%decomp_cascade_ntransfer_col      (begc:endc,1:ndecomp_cascade_transitions                   ))
@@ -273,7 +455,27 @@ contains
 
     allocate(this%decomp_npools_sourcesink_col (begc:endc,1:nlevdecomp_full,1:ndecomp_pools))
     this%decomp_npools_sourcesink_col (:,:,:) = nan
+    if(use_fates)then
+       allocate(this%fates_litter_flux(begc:endc)); this%fates_litter_flux(:) = nan
+    else
+       allocate(this%fates_litter_flux(0:0)); this%fates_litter_flux(:) = nan
+    end if
+    
+    ! Allocate soil Matrix setup
+    if(use_soil_matrixcn)then
 
+       Ntrans = (ndecomp_cascade_transitions-ndecomp_cascade_outtransitions)*nlevdecomp
+       call this%AKsoiln%InitSM                (ndecomp_pools*nlevdecomp,begc,endc,Ntrans+ndecomp_pools*nlevdecomp)
+       call this%AKallsoiln%InitSM             (ndecomp_pools*nlevdecomp,begc,endc,Ntrans+decomp_cascade_con%Ntri_setup+nlevdecomp)
+        this%NE_AKallsoiln = (Ntrans+nlevdecomp*ndecomp_pools) + (Ntrans+decomp_cascade_con%Ntri_setup + nlevdecomp) + (ndecomp_pools*nlevdecomp)
+        allocate(this%RI_AKallsoiln(1:this%NE_AKallsoiln)); this%RI_AKallsoiln(1:this%NE_AKallsoiln)=-9999
+        allocate(this%CI_AKallsoiln(1:this%NE_AKallsoiln)); this%CI_AKallsoiln(1:this%NE_AKallsoiln)=-9999
+        Ntrans_diag = (ndecomp_cascade_transitions-ndecomp_cascade_outtransitions)*nlevdecomp+ndecomp_pools_vr
+        allocate(this%RI_na(1:Ntrans_diag)); this%RI_na(1:Ntrans_diag) = -9999
+        allocate(this%CI_na(1:Ntrans_diag)); this%CI_na(1:Ntrans_diag) = -9999
+       call this%Ksoiln%InitDM       (ndecomp_pools*nlevdecomp,begc,endc)
+       call this%matrix_Ninput%InitV (ndecomp_pools*nlevdecomp,begc,endc)
+    end if
   end subroutine InitAllocate
 
   !------------------------------------------------------------------------
@@ -294,7 +496,7 @@ contains
     integer        :: begc, endc
     character(24)  :: fieldname
     character(100) :: longname
-    character(8)   :: vr_suffix
+    character(8)   :: vr_suffix,default
     real(r8), pointer :: data2dptr(:,:), data1dptr(:) ! temp. pointers for slicing larger arrays
     !------------------------------------------------------------------------
 
@@ -316,15 +518,330 @@ contains
          avgflag='A', long_name='atmospheric N deposition to soil mineral N', &
          ptr_col=this%ndep_to_sminn_col)
 
+    if (use_fan) then
+       this%manure_tan_appl_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_TAN_APP', units='gN/m^2/s', &
+            avgflag='A', long_name='Manure ammonical N applied on soil', &
+            ptr_col=this%manure_tan_appl_col)
+
+       this%manure_n_appl_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_N_APP', units='gN/m^2/s', &
+            avgflag='A', long_name='Manure N applied on soil', &
+            ptr_col=this%manure_n_appl_col)
+
+       this%manure_n_grz_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_N_GRZ', units='gN/m^2/s', &
+            avgflag='A', long_name='Manure N from grazing animals', &
+            ptr_col=this%manure_n_grz_col)
+
+       this%manure_n_mix_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_N_MIX', units='gN/m^2/s', &
+            avgflag='A', long_name='Manure N in produced mixed systems', &
+            ptr_col=this%manure_n_mix_col)
+
+       this%manure_n_barns_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_N_BARNS', units='gN/m^2/s', &
+            avgflag='A', long_name='Manure N in produced barns', &
+            ptr_col=this%manure_n_barns_col)
+
+       this%fert_n_appl_col(begc:endc) = spval
+       call hist_addfld1d( fname='FERT_N_APP', units='gN/m^2/s', &
+            avgflag='A', long_name='Fertilizer N applied on soil', &
+            ptr_col=this%fert_n_appl_col)
+
+       this%otherfert_n_appl_col(begc:endc) = spval
+       call hist_addfld1d( fname='OTHERFERT_N_APP', units='gN/m^2/s', &
+            avgflag='A', long_name='Non-urea fertilizer N applied on soil', &
+            ptr_col=this%otherfert_n_appl_col)
+
+       this%manure_n_transf_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_N_TRANSF', units='gN/m^2/s', &
+            avgflag='A', long_name='Manure N moved from crop to natural column', &
+            ptr_col=this%manure_n_transf_col)
+
+       this%nh3_barns_col(begc:endc) = spval
+       call hist_addfld1d( fname='NH3_BARNS', units='gN/m^2/s', &
+            avgflag='A', long_name='NH3 emitted from animal housings', &
+            ptr_col=this%nh3_barns_col)
+
+       this%nh3_stores_col(begc:endc) = spval
+       call hist_addfld1d( fname='NH3_STORES', units='gN/m^2/s', &
+            avgflag='A', long_name='NH3 emitted from stored manure', &
+            ptr_col=this%nh3_stores_col)
+
+       this%nh3_grz_col(begc:endc) = spval
+       call hist_addfld1d( fname='NH3_GRZ', units='gN/m^2/s', &
+            avgflag='A', long_name='NH3 emitted from manure on pastures', &
+            ptr_col=this%nh3_grz_col)
+
+       this%nh3_manure_app_col(begc:endc) = spval
+       call hist_addfld1d( fname='NH3_MANURE_APP', units='gN/m^2/s', &
+            avgflag='A', long_name='NH3 emitted from manure applied on crops and grasslands', &
+            ptr_col=this%nh3_manure_app_col)
+
+       this%nh3_fert_col(begc:endc) = spval
+       call hist_addfld1d( fname='NH3_FERT', units='gN/m^2/s', &
+            avgflag='A', long_name='NH3 emitted from fertilizer applied on crops', &
+            ptr_col=this%nh3_fert_col)
+
+       this%nh3_otherfert_col(begc:endc) = spval
+       call hist_addfld1d( fname='NH3_OTHERFERT', units='gN/m^2/s', &
+            avgflag='A', long_name='NH3 emitted from fertilizers other than urea', &
+            ptr_col=this%nh3_otherfert_col)
+
+       this%nh3_total_col(begc:endc) = spval
+       call hist_addfld1d( fname='NH3_TOTAL', units='gN/m^2/s', &
+            avgflag='A', long_name='Total NH3 emissions include agricultural land and natural land', &
+            ptr_col=this%nh3_total_col)
+
+       this%manure_no3_to_soil_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_NO3_TO_SOIL', units='gN/m^2/s', &
+            avgflag='A', long_name='Manure nitrification flux', &
+            ptr_col=this%manure_no3_to_soil_col)
+
+       this%fert_no3_to_soil_col(begc:endc) = spval
+       call hist_addfld1d( fname='FERT_NO3_TO_SOIL', units='gN/m^2/s', &
+            avgflag='A', long_name='Fertilizer nitrification flux', &
+            ptr_col=this%fert_no3_to_soil_col)
+
+       this%fert_nh4_to_soil_col(begc:endc) = spval
+       call hist_addfld1d( fname='FERT_NH4_TO_SOIL', units='gN/m^2/s', &
+            avgflag='A', long_name='Flux of NH4 to soil mineral pools, fertilizer', &
+            ptr_col=this%fert_nh4_to_soil_col)
+
+       this%manure_nh4_to_soil_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_NH4_TO_SOIL', units='gN/m^2/s', &
+            avgflag='A', long_name='Flux of NH4 to soil mineral pools, manure', &
+            ptr_col=this%manure_nh4_to_soil_col)
+
+       this%manure_nh4_runoff_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_NH4_RUNOFF', units='gN/m^2/s', &
+            avgflag='A', long_name='NH4 in surface runoff, manure, FAN', &
+            ptr_col=this%manure_nh4_runoff_col)
+
+       this%fert_nh4_runoff_col(begc:endc) = spval
+       call hist_addfld1d( fname='FERT_NH4_RUNOFF', units='gN/m^2/s', &
+            avgflag='A', long_name='NH4 (and urea) in surface runoff, fertilizer', &
+            ptr_col=this%fert_nh4_runoff_col)
+
+       this%synthfert_n_to_sminn_col(begc:endc) = spval
+       call hist_addfld1d( fname='SYNTHFERT_N_TO_SMINN', units='gN/m^2/s', &
+            avgflag='A', long_name='Fertilizer NH4 and urea-N from FAN to soil mineral pools', &
+            ptr_col=this%synthfert_n_to_sminn_col)
+
+       this%manure_n_to_sminn_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_N_TO_SMINN', units='gN/m^2/s', &
+            avgflag='A', long_name='Manure NH4 from FAN to soil mineral pools', &
+            ptr_col=this%manure_n_to_sminn_col)
+
+       this%manure_n_total_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_N_TOTAL', units='gN/m^2/s', &
+            avgflag='A', long_name='Total manure N produced', &
+            ptr_col=this%manure_n_total_col)
+
+       this%nox_nitrify_grz_col(begc:endc) = spval
+       call hist_addfld1d( fname='NOx_NITRIFY_GRZ', units='gN/m^2/s', &
+            avgflag='A', long_name='NOx emitted from nitrification of manure on pastures', &
+            ptr_col=this%nox_nitrify_grz_col)
+
+       this%n2o_nitrify_grz_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2O_NITRIFY_GRZ', units='gN/m^2/s', &
+            avgflag='A', long_name='N2O emitted from nitrification of manure on pastures', &
+            ptr_col=this%n2o_nitrify_grz_col)
+
+       this%n2_denitrify_grz_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2_DENITRIFY_GRZ', units='gN/m^2/s', &
+            avgflag='A', long_name='N2 emitted from denitrification of manure on pastures', &
+            ptr_col=this%n2_denitrify_grz_col)
+       
+       this%nox_denitrify_grz_col(begc:endc) = spval
+       call hist_addfld1d( fname='NOx_DENITRIFY_GRZ', units='gN/m^2/s', &
+            avgflag='A', long_name='NOx emitted from denitrification of manure on pastures', &
+            ptr_col=this%nox_denitrify_grz_col)
+
+       this%n2o_denitrify_grz_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2O_DENITRIFY_GRZ', units='gN/m^2/s', &
+            avgflag='A', long_name='N2O emitted from denitrification of manure on pastures', &
+            ptr_col=this%n2o_denitrify_grz_col)
+
+       this%nox_nitrify_app_col(begc:endc) = spval
+       call hist_addfld1d( fname='NOx_NITRIFY_APP', units='gN/m^2/s', &
+            avgflag='A', long_name='NOx emitted from nitrification of manure in slurry', &
+            ptr_col=this%nox_nitrify_app_col)
+
+       this%n2o_nitrify_app_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2O_NITRIFY_APP', units='gN/m^2/s', &
+            avgflag='A', long_name='N2O emitted from nitrification of manure in slurry', &
+            ptr_col=this%n2o_nitrify_app_col)
+
+       this%n2_denitrify_app_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2_DENITRIFY_APP', units='gN/m^2/s', &
+            avgflag='A', long_name='N2 emitted from denitrification of manure in slurry', &
+            ptr_col=this%n2_denitrify_app_col)
+       
+       this%nox_denitrify_app_col(begc:endc) = spval
+       call hist_addfld1d( fname='NOx_DENITRIFY_APP', units='gN/m^2/s', &
+            avgflag='A', long_name='NOx emitted from denitrification of manure in slurry', &
+            ptr_col=this%nox_denitrify_app_col)
+
+       this%n2o_denitrify_app_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2O_DENITRIFY_APP', units='gN/m^2/s', &
+            avgflag='A', long_name='N2O emitted from denitrification of manure in slurry', &
+            ptr_col=this%n2o_denitrify_app_col)
+
+       this%nox_nitrify_fert_col(begc:endc) = spval
+       call hist_addfld1d( fname='NOx_NITRIFY_FERT', units='gN/m^2/s', &
+            avgflag='A', long_name='NOx emitted from nitrification of fertilizers (urea)', &
+            ptr_col=this%nox_nitrify_fert_col)
+
+       this%n2o_nitrify_fert_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2O_NITRIFY_FERT', units='gN/m^2/s', &
+            avgflag='A', long_name='N2O emitted from nitrification of fertilizers (urea)', &
+            ptr_col=this%n2o_nitrify_fert_col)
+
+       this%n2_denitrify_fert_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2_DENITRIFY_FERT', units='gN/m^2/s', &
+            avgflag='A', long_name='N2 emitted from denitrification of fertilizers (urea)', &
+            ptr_col=this%n2_denitrify_fert_col)
+       
+       this%nox_denitrify_fert_col(begc:endc) = spval
+       call hist_addfld1d( fname='NOx_DENITRIFY_FERT', units='gN/m^2/s', &
+            avgflag='A', long_name='NOx emitted from denitrification of fertilizers (urea)', &
+            ptr_col=this%nox_denitrify_fert_col)
+
+       this%n2o_denitrify_fert_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2O_DENITRIFY_FERT', units='gN/m^2/s', &
+            avgflag='A', long_name='N2O emitted from denitrification of fertilizers (urea)', &
+            ptr_col=this%n2o_denitrify_fert_col)
+
+        this%nox_nitrify_otherfert_col(begc:endc) = spval
+       call hist_addfld1d( fname='NOx_NITRIFY_OTHERFERT', units='gN/m^2/s', &
+            avgflag='A', long_name='NOx emitted from nitrification of Non-urea fertilizer', &
+            ptr_col=this%nox_nitrify_otherfert_col)
+
+       this%n2o_nitrify_otherfert_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2O_NITRIFY_OTHERFERT', units='gN/m^2/s', &
+            avgflag='A', long_name='N2O emitted from nitrification of Non-urea fertilizer', &
+            ptr_col=this%n2o_nitrify_otherfert_col)
+
+       this%n2_denitrify_otherfert_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2_DENITRIFY_OTHERFERT', units='gN/m^2/s', &
+            avgflag='A', long_name='N2 emitted from denitrification of Non-urea fertilizer', &
+            ptr_col=this%n2_denitrify_otherfert_col)
+
+       this%nox_denitrify_otherfert_col(begc:endc) = spval
+       call hist_addfld1d( fname='NOx_DENITRIFY_OTHERFERT', units='gN/m^2/s', &
+            avgflag='A', long_name='NOx emitted from denitrification of Non-urea fertilizer', &
+            ptr_col=this%nox_denitrify_otherfert_col)
+
+       this%n2o_denitrify_otherfert_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2O_DENITRIFY_OTHERFERT', units='gN/m^2/s', &
+            avgflag='A', long_name='N2O emitted from denitrification of Non-urea fertilizer', &
+            ptr_col=this%n2o_denitrify_otherfert_col)
+
+       this%manure_nitrate_runoff_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_NITRATE_RUNOFF', units='gN/m^2/s', &
+            avgflag='A', long_name='Nitrate runoff flux from manure', &
+            ptr_col=this%manure_nitrate_runoff_col)
+
+       this%fert_nitrate_runoff_col(begc:endc) = spval
+       call hist_addfld1d( fname='FERT_NITRATE_RUNOFF', units='gN/m^2/s', &
+            avgflag='A', long_name='Nitrate runoff flux from fertilizers', &
+            ptr_col=this%fert_nitrate_runoff_col)
+
+       this%manure_nitrate_to_soil_col(begc:endc) = spval
+       call hist_addfld1d( fname='MANURE_NITRATE_TO_SOIL', units='gN/m^2/s', &
+            avgflag='A', long_name='Nitrate flux to depp soil layer from manure', &
+            ptr_col=this%manure_nitrate_to_soil_col)
+
+       this%fert_nitrate_to_soil_col(begc:endc) = spval
+       call hist_addfld1d( fname='FERT_NITRATE_TO_SOIL', units='gN/m^2/s', &
+            avgflag='A', long_name='Nitrate flux to deep soil layer from fertilizers', &
+            ptr_col=this%fert_nitrate_to_soil_col)
+
+       this%canopy_to_soil_col(begc:endc) = spval
+       call hist_addfld1d( fname='CANOPY_TO_SOIL', units='gN/m^2/s', &
+            avgflag='A', long_name='FANv3:Canopy captured NOx goes back to NH4+ pool', &
+            ptr_col=this%canopy_to_soil_col)
+
+       this%nox_nitrify_total_col(begc:endc) = spval
+       call hist_addfld1d( fname='NOx_NITRIFY_TOTAL', units='gN/m^2/s', &
+            avgflag='A', long_name='Total NOx emission from nitrification', &
+            ptr_col=this%nox_nitrify_total_col)
+
+       this%nox_denitrify_total_col(begc:endc) = spval
+       call hist_addfld1d( fname='NOx_DENITRIFY_TOTAL', units='gN/m^2/s', &
+            avgflag='A', long_name='Total NOx emission from denitrification', &
+            ptr_col=this%nox_denitrify_total_col)
+
+       this%n2o_nitrify_total_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2O_NITRIFY_TOTAL', units='gN/m^2/s', &
+            avgflag='A', long_name='Total N2O emission from nitrification', &
+            ptr_col=this%n2o_nitrify_total_col)
+
+       this%n2o_denitrify_total_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2O_DENITRIFY_TOTAL', units='gN/m^2/s', &
+            avgflag='A', long_name='Total N2O emission from denitrification', &
+            ptr_col=this%n2o_denitrify_total_col)
+
+       this%nox_total_col(begc:endc) = spval
+       call hist_addfld1d( fname='NOx_TOTAL', units='gN/m^2/s', &
+            avgflag='A', long_name='Total NOx emission from soil', &
+            ptr_col=this%nox_total_col)
+
+       this%n2o_total_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2O_TOTAL', units='gN/m^2/s', &
+            avgflag='A', long_name='Total N2O emission from soil', &
+            ptr_col=this%n2o_total_col)
+
+       this%n2_total_col(begc:endc) = spval
+       call hist_addfld1d( fname='N2_TOTAL', units='gN/m^2/s', &
+            avgflag='A', long_name='Total N2 emission from soil', &
+            ptr_col=this%n2_total_col)
+    end if
+
+    this%fan_totnin_col(begc:endc) = spval
+    call hist_addfld1d(fname='FAN_TOTNIN', units='gN/m^2/s', &
+         avgflag='A', long_name='Total N input into FAN', &
+         ptr_col=this%fan_totnin_col, default='inactive')
+    this%fan_totnout_col(begc:endc) = spval
+    call hist_addfld1d(fname='FAN_TOTNOUT', units='gN/m^2/s', &
+         avgflag='A', long_name='Total N output from FAN', &
+         ptr_col=this%fan_totnout_col, default='inactive')
+
+    this%nh4_upward_diffusion_col(begc:endc) = spval
+    call hist_addfld1d( fname='NH4_UPWARD_DIFFUSION', units='gN/m^2/s', &
+         avgflag='A', long_name='FANv3:NH4+ diffusion from CLM to FAN', &
+         ptr_col=this%nh4_upward_diffusion_col)
+
+    
+    if (use_fun) then
+       default = 'inactive'
+    else
+       default = 'active'
+    end if
+
     this%nfix_to_sminn_col(begc:endc) = spval
     call hist_addfld1d (fname='NFIX_TO_SMINN', units='gN/m^2/s', &
          avgflag='A', long_name='symbiotic/asymbiotic N fixation to soil mineral N', &
-         ptr_col=this%nfix_to_sminn_col)
+         ptr_col=this%nfix_to_sminn_col, default=default)
 
-    this%ffix_to_sminn_col(begc:endc) = spval
-    call hist_addfld1d (fname='FFIX_TO_SMINN', units='gN/m^2/s', &
-         avgflag='A', long_name='free living  N fixation to soil mineral N', &
-         ptr_col=this%ffix_to_sminn_col)
+    if ( use_fun )then
+       this%ffix_to_sminn_col(begc:endc) = spval
+       call hist_addfld1d (fname='FFIX_TO_SMINN', units='gN/m^2/s', &
+            avgflag='A', long_name='free living  N fixation to soil mineral N', &
+            ptr_col=this%ffix_to_sminn_col, default='active')
+       
+       this%sminn_to_plant_fun_no3_vr_col(begc:endc, :) = spval
+       call hist_addfld_decomp (fname='SMINN_TO_PLANT_FUN_NO3', units='gN/m^2/s', type2d='levdcmp', &
+            avgflag='A', long_name='plant uptake of NO3, FUN', &
+            ptr_col=this%sminn_to_plant_fun_no3_vr_col, default='active') 
+
+       this%sminn_to_plant_fun_nh4_vr_col(begc:endc, :) = spval
+       call hist_addfld_decomp (fname='SMINN_TO_PLANT_FUN_NH4', units='gN/m^2/s', type2d='levdcmp', &
+            avgflag='A', long_name='plant uptake of NH4, FUN', &
+            ptr_col=this%sminn_to_plant_fun_nh4_vr_col, default='active')
+    end if
 
     do l = 1, ndecomp_cascade_transitions
        ! vertically integrated fluxes
@@ -334,14 +851,14 @@ contains
           data1dptr => this%decomp_cascade_sminn_flux_col(:,l)
           if ( decomp_cascade_con%cascade_receiver_pool(l) /= 0 ) then
              fieldname = 'SMINN_TO_'//&
-                  trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_receiver_pool(l)))//'N_'//&
+                  trim(decomp_cascade_con%decomp_pool_name_short(decomp_cascade_con%cascade_receiver_pool(l)))//'N_'//&
                   trim(decomp_cascade_con%decomp_pool_name_short(decomp_cascade_con%cascade_donor_pool(l)))
              longname =  'mineral N flux for decomp. of '&
                   //trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_donor_pool(l)))//&
                   'to '//trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_receiver_pool(l)))
           else
              fieldname = trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_donor_pool(l)))&
-                  //'N_TO_SMINN'
+                  //'_N_TO_SMINN'
              longname =  'mineral N flux for decomp. of '&
                   //trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_donor_pool(l)))
           endif
@@ -354,8 +871,8 @@ contains
        if ( decomp_cascade_con%cascade_receiver_pool(l) /= 0 ) then
           this%decomp_cascade_ntransfer_col(begc:endc,l) = spval
           data1dptr => this%decomp_cascade_ntransfer_col(:,l)
-          fieldname = trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_donor_pool(l)))//'N_TO_'//&
-               trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_receiver_pool(l)))//'N'
+          fieldname = trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_donor_pool(l)))//'_N_TO_'//&
+               trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_receiver_pool(l)))//'_N'
           longname =  'decomp. of '//trim(decomp_cascade_con%decomp_pool_name_long(decomp_cascade_con%cascade_donor_pool(l)))//&
                ' N to '//trim(decomp_cascade_con%decomp_pool_name_long(decomp_cascade_con%cascade_receiver_pool(l)))//' N'
           call hist_addfld1d (fname=fieldname, units='gN/m^2',  &
@@ -371,14 +888,14 @@ contains
              data2dptr => this%decomp_cascade_sminn_flux_vr_col(:,:,l)
              if ( decomp_cascade_con%cascade_receiver_pool(l) /= 0 ) then
                 fieldname = 'SMINN_TO_'&
-                     //trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_receiver_pool(l)))//'N_'//&
+                     //trim(decomp_cascade_con%decomp_pool_name_short(decomp_cascade_con%cascade_receiver_pool(l)))//'N_'//&
                      trim(decomp_cascade_con%decomp_pool_name_short(decomp_cascade_con%cascade_donor_pool(l)))//trim(vr_suffix)
                 longname =  'mineral N flux for decomp. of '&
                      //trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_donor_pool(l)))//&
                      'to '//trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_receiver_pool(l)))
              else
                 fieldname = trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_donor_pool(l)))&
-                     //'N_TO_SMINN'//trim(vr_suffix)
+                     //'_N_TO_SMINN'//trim(vr_suffix)
                 longname =  'mineral N flux for decomp. of '&
                      //trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_donor_pool(l)))
              endif
@@ -391,9 +908,9 @@ contains
           if ( decomp_cascade_con%cascade_receiver_pool(l) /= 0 ) then
              this%decomp_cascade_ntransfer_vr_col(begc:endc,:,l) = spval
              data2dptr => this%decomp_cascade_ntransfer_vr_col(:,:,l)
-             fieldname = trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_donor_pool(l)))//'N_TO_'//&
+             fieldname = trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_donor_pool(l)))//'_N_TO_'//&
                   trim(decomp_cascade_con%decomp_pool_name_history(decomp_cascade_con%cascade_receiver_pool(l)))&
-                  //'N'//trim(vr_suffix)
+                  //'_N'//trim(vr_suffix)
              longname =  'decomp. of '&
                   //trim(decomp_cascade_con%decomp_pool_name_long(decomp_cascade_con%cascade_donor_pool(l)))//&
                   ' N to '//trim(decomp_cascade_con%decomp_pool_name_long(decomp_cascade_con%cascade_receiver_pool(l)))//' N'
@@ -419,7 +936,7 @@ contains
        if ( .not. decomp_cascade_con%is_cwd(k) ) then
           this%decomp_npools_leached_col(begc:endc,k) = spval
           data1dptr => this%decomp_npools_leached_col(:,k)
-          fieldname = 'M_'//trim(decomp_cascade_con%decomp_pool_name_history(k))//'N_TO_LEACHING'
+          fieldname = 'M_'//trim(decomp_cascade_con%decomp_pool_name_history(k))//'_N_TO_LEACHING'
           longname =  trim(decomp_cascade_con%decomp_pool_name_long(k))//' N leaching loss'
           call hist_addfld1d (fname=fieldname, units='gN/m^2/s', &
                avgflag='A', long_name=longname, &
@@ -427,7 +944,7 @@ contains
 
           this%decomp_npools_transport_tendency_col(begc:endc,:,k) = spval
           data2dptr => this%decomp_npools_transport_tendency_col(:,:,k)
-          fieldname = trim(decomp_cascade_con%decomp_pool_name_history(k))//'N_TNDNCY_VERT_TRANSPORT'
+          fieldname = trim(decomp_cascade_con%decomp_pool_name_history(k))//'_N_TNDNCY_VERT_TRANSPORT'
           longname =  trim(decomp_cascade_con%decomp_pool_name_long(k))//' N tendency due to vertical transport'
           call hist_addfld_decomp (fname=fieldname, units='gN/m^3/s',  type2d='levdcmp', &
                avgflag='A', long_name=longname, &
@@ -678,6 +1195,8 @@ contains
     end if
 
     if (use_nitrif_denitrif) then
+       ! NOTE that the calculation for diffusivity here uses coefficients for oxygen.
+       ! It may be more appropriate to use coefficients for N(2)O instead.
        this%diffus_col(begc:endc,:) = spval
        call hist_addfld_decomp (fname='diffus', units='m^2/s', type2d='levdcmp', &
             avgflag='A', long_name='diffusivity', &
@@ -710,6 +1229,27 @@ contains
        call hist_addfld_decomp (fname='fr_WFPS', units='fraction', type2d='levdcmp', &
             avgflag='A', long_name='fr_WFPS', &
             ptr_col=this%fr_WFPS_col, default='inactive')
+    end if
+
+    if (use_nitrif_denitrif) then
+       this%fd_WFPS_col(begc:endc,:) = spval
+       call hist_addfld_decomp (fname='fd_WFPS', units='fraction', type2d='levdcmp', &
+            avgflag='A', long_name='fd_WFPS', &
+            ptr_col=this%fd_WFPS_col, default='inactive')
+    end if
+
+    if (use_nitrif_denitrif) then
+       this%ratio_nox_n2o_col(begc:endc,:) = spval
+       call hist_addfld_decomp (fname='ratio_nox_n2o', units='ratio', type2d='levdcmp', &
+            avgflag='A', long_name='ratio_nox_n2o', &
+            ptr_col=this%ratio_nox_n2o_col, default='inactive')
+    end if 
+ 
+    if (use_nitrif_denitrif) then
+       this%nitrif_lost_as_n2o_col(begc:endc,:) = spval
+       call hist_addfld_decomp (fname='nitrif_lost_as_n2o', units='fraction', type2d='levdcmp', &
+            avgflag='A', long_name='nitrif_lost_as_n2o', &
+            ptr_col=this%nitrif_lost_as_n2o_col, default='inactive')
     end if
 
     if (use_nitrif_denitrif) then
@@ -816,6 +1356,26 @@ contains
        call hist_addfld1d (fname='F_N2O_DENIT', units='gN/m^2/s', &
             avgflag='A', long_name='denitrification N2O flux', &
             ptr_col=this%f_n2o_denit_col)
+
+       this%f_nox_nit_col(begc:endc) = spval
+       call hist_addfld1d (fname='F_NOx_NIT', units='gN/m^2/s', &
+            avgflag='A', long_name='nitrification NOx flux', &
+            ptr_col=this%f_nox_nit_col)
+
+       this%f_nox_denit_col(begc:endc) = spval
+       call hist_addfld1d (fname='F_NOx_DENIT', units='gN/m^2/s', &
+            avgflag='A', long_name='denitrification NOx flux', &
+            ptr_col=this%f_nox_denit_col)
+       
+       this%f_n2_denit_col(begc:endc) = spval
+       call hist_addfld1d (fname='F_N2_DENIT', units='gN/m^2/s', &
+            avgflag='A', long_name='denitrification N2 flux', &
+            ptr_col=this%f_n2_denit_col)
+
+       this%f_canopy_to_soil_col(begc:endc) = spval
+       call hist_addfld1d (fname='F_CANOPY_TO_SOIL', units='gN/m^2/s', &
+            avgflag='A', long_name='CLM:Canopy captured NOx goes back to NH4+ pool', &
+            ptr_col=this%f_canopy_to_soil_col)
     end if
 
     if (use_crop) then
@@ -823,6 +1383,11 @@ contains
        call hist_addfld1d (fname='FERT_TO_SMINN', units='gN/m^2/s', &
             avgflag='A', long_name='fertilizer to soil mineral N', &
             ptr_col=this%fert_to_sminn_col, default='inactive')
+
+       this%nitrate_n_to_sminn_col(begc:endc) = spval
+       call hist_addfld1d( fname='NITRATE_N_TO_SMINN', units='gN/m^2/s', &
+            avgflag='A', long_name='NO3 from FANv3 to soil mineral pools', &
+            ptr_col=this%nitrate_n_to_sminn_col, default='inactive')
     end if
 
     if (use_crop .and. .not. use_fun) then
@@ -874,72 +1439,6 @@ contains
   end subroutine InitCold
 
   !-----------------------------------------------------------------------
-  subroutine Restart (this,  bounds, ncid, flag )
-    !
-    ! !DESCRIPTION: 
-    ! Read/write CN restart data for carbon state
-    !
-    ! !USES:
-    use restUtilMod
-    use ncdio_pio
-    !
-    ! !ARGUMENTS:
-    class(soilbiogeochem_nitrogenflux_type) :: this
-    type(bounds_type) , intent(in)    :: bounds 
-    type(file_desc_t) , intent(inout) :: ncid   ! netcdf id
-    character(len=*)  , intent(in)    :: flag   !'read' or 'write'
-    !
-    ! !LOCAL VARIABLES:
-    integer :: j,c ! indices
-    logical :: readvar      ! determine if variable is on initial file
-    real(r8), pointer :: ptr2d(:,:) ! temp. pointers for slicing larger arrays
-    real(r8), pointer :: ptr1d(:)   ! temp. pointers for slicing larger arrays
-    !------------------------------------------------------------------------
-
-    if (use_nitrif_denitrif) then
-       ! pot_f_nit_vr
-       if (use_vertsoilc) then
-          ptr2d => this%pot_f_nit_vr_col(:,:)
-          call restartvar(ncid=ncid, flag=flag, varname='pot_f_nit_vr_vr', xtype=ncd_double, &
-               dim1name='column', dim2name='levgrnd', switchdim=.true., &
-               long_name='potential soil nitrification flux', units='gN/m3/s', &
-               interpinic_flag='interp', readvar=readvar, data=ptr2d)
-       else
-          ptr1d => this%pot_f_nit_vr_col(:,1)
-          call restartvar(ncid=ncid, flag=flag, varname='pot_f_nit_vr', xtype=ncd_double, &
-               dim1name='column', &
-               long_name='soil nitrification flux', units='gN/m3/s', &
-               interpinic_flag='interp', readvar=readvar, data=ptr1d)
-       end if
-       if (flag=='read' .and. .not. readvar) then
-          call endrun(msg= 'ERROR:: pot_f_nit_vr'//' is required on an initialization dataset' )
-       end if
-    end if
-
-    if (use_nitrif_denitrif) then
-       ! f_nit_vr
-       if (use_vertsoilc) then
-          ptr2d => this%f_nit_vr_col(:,:)
-          call restartvar(ncid=ncid, flag=flag, varname='f_nit_vr_vr', xtype=ncd_double, &
-               dim1name='column', dim2name='levgrnd', switchdim=.true., &
-               long_name='soil nitrification flux', units='gN/m3/s', &
-               interpinic_flag='interp', readvar=readvar, data=ptr2d) 
-       else
-          ptr1d => this%f_nit_vr_col(:,1)
-          call restartvar(ncid=ncid, flag=flag, varname='f_nit_vr', xtype=ncd_double, &
-               dim1name='column', &
-               long_name='soil nitrification flux', units='gN/m3/s', &
-               interpinic_flag='interp', readvar=readvar, data=ptr1d)
-       end if
-       if (flag=='read' .and. .not. readvar) then
-          call endrun(msg='ERROR:: f_nit_vr'//' is required on an initialization dataset'//&
-               errMsg(sourcefile, __LINE__))
-       end if
-    end if
-
-  end subroutine Restart
-
-  !-----------------------------------------------------------------------
   subroutine SetValues ( this, &
        num_column, filter_column, value_column)
     !
@@ -979,7 +1478,10 @@ contains
              this%smin_nh4_to_plant_vr_col(i,j)          = value_column
              this%f_n2o_denit_vr_col(i,j)                = value_column
              this%f_n2o_nit_vr_col(i,j)                  = value_column
-
+             this%f_nox_denit_vr_col(i,j)                = value_column
+             this%f_nox_nit_vr_col(i,j)                  = value_column
+             this%f_n2_denit_vr_col(i,j)                 = value_column
+             this%f_canopy_to_soil_vr_col(i,j)           = value_column
              this%smin_no3_massdens_vr_col(i,j)          = value_column
              this%k_nitr_t_vr_col(i,j)                   = value_column
              this%k_nitr_ph_vr_col(i,j)                  = value_column
@@ -989,14 +1491,15 @@ contains
              this%fmax_denit_carbonsubstrate_vr_col(i,j) = value_column 
              this%fmax_denit_nitrate_vr_col(i,j)         = value_column 
              this%f_denit_base_vr_col(i,j)               = value_column
-
              this%diffus_col(i,j)                        = value_column
              this%ratio_k1_col(i,j)                      = value_column
              this%ratio_no3_co2_col(i,j)                 = value_column
              this%soil_co2_prod_col(i,j)                 = value_column
              this%fr_WFPS_col(i,j)                       = value_column
+             this%fd_WFPS_col(i,j)                       = value_column
              this%soil_bulkdensity_col(i,j)              = value_column
-
+             this%ratio_nox_n2o_col(i,j)                 = value_column
+             this%nitrif_lost_as_n2o_col(i,j)            = value_column
              this%r_psi_col(i,j)                         = value_column
              this%anaerobic_frac_col(i,j)                = value_column
           end if
@@ -1018,6 +1521,7 @@ contains
        this%nfix_to_sminn_col(i)             = value_column
        this%ffix_to_sminn_col(i)             = value_column
        this%fert_to_sminn_col(i)             = value_column
+       this%nitrate_n_to_sminn_col(i)        = value_column
        this%soyfixn_to_sminn_col(i)          = value_column
        this%potential_immob_col(i)           = value_column
        this%actual_immob_col(i)              = value_column
@@ -1034,6 +1538,10 @@ contains
           this%pot_f_denit_col(i)            = value_column
           this%f_n2o_denit_col(i)            = value_column
           this%f_n2o_nit_col(i)              = value_column
+          this%f_nox_denit_col(i)            = value_column
+          this%f_nox_nit_col(i)              = value_column
+          this%f_n2_denit_col(i)             = value_column
+          this%f_canopy_to_soil_col(i)       = value_column
           this%smin_no3_leached_col(i)       = value_column
           this%smin_no3_runoff_col(i)        = value_column
        else
@@ -1043,7 +1551,72 @@ contains
        this%ninputs_col(i)                   = value_column
        this%noutputs_col(i)                  = value_column
        this%som_n_leached_col(i)             = value_column
+       this%fan_totnin_col(i)                = value_column
+       this%fan_totnout_col(i)               = value_column
+       this%nh4_upward_diffusion_col(i)      = value_column
     end do
+
+    if ( use_fan ) then
+       do fi = 1,num_column
+          i = filter_column(fi)
+          this%manure_tan_appl_col(i)       = value_column
+          this%manure_n_appl_col(i)         = value_column
+          this%manure_n_grz_col(i)          = value_column
+          this%manure_n_mix_col(i)          = value_column
+          this%manure_n_barns_col(i)        = value_column
+          this%fert_n_appl_col(i)           = value_column
+          this%otherfert_n_appl_col(i)      = value_column
+          this%manure_n_transf_col(i)       = value_column
+          this%nh3_barns_col(i)             = value_column
+          this%nh3_stores_col(i)            = value_column
+          this%nh3_grz_col(i)               = value_column
+          this%nh3_manure_app_col(i)        = value_column
+          this%nh3_fert_col(i)              = value_column
+          this%nh3_otherfert_col(i)         = value_column
+          this%nh3_total_col(i)             = value_column
+          this%manure_no3_to_soil_col(i)    = value_column
+          this%fert_no3_to_soil_col(i)      = value_column
+          this%manure_nh4_to_soil_col(i)    = value_column
+          this%fert_nh4_to_soil_col(i)      = value_column
+          this%manure_nh4_runoff_col(i)     = value_column
+          this%fert_nh4_runoff_col(i)       = value_column
+          this%manure_n_to_sminn_col(i)     = value_column
+          this%manure_n_total_col(i)        = value_column
+          this%synthfert_n_to_sminn_col(i)  = value_column
+          this%nox_nitrify_grz_col(i)       = value_column
+          this%n2o_nitrify_grz_col(i)       = value_column
+          this%n2_denitrify_grz_col(i)      = value_column
+          this%nox_denitrify_grz_col(i)     = value_column
+          this%n2o_denitrify_grz_col(i)     = value_column
+          this%nox_nitrify_app_col(i)       = value_column
+          this%n2o_nitrify_app_col(i)       = value_column
+          this%n2_denitrify_app_col(i)      = value_column
+          this%nox_denitrify_app_col(i)     = value_column
+          this%n2o_denitrify_app_col(i)     = value_column
+          this%nox_nitrify_fert_col(i)      = value_column
+          this%n2o_nitrify_fert_col(i)      = value_column
+          this%n2_denitrify_fert_col(i)     = value_column
+          this%nox_denitrify_fert_col(i)    = value_column
+          this%n2o_denitrify_fert_col(i)    = value_column
+          this%nox_nitrify_otherfert_col(i)   = value_column
+          this%n2o_nitrify_otherfert_col(i)   = value_column
+          this%n2_denitrify_otherfert_col(i)  = value_column
+          this%nox_denitrify_otherfert_col(i) = value_column
+          this%n2o_denitrify_otherfert_col(i) = value_column
+          this%manure_nitrate_runoff_col(i)   = value_column
+          this%fert_nitrate_runoff_col(i)     = value_column
+          this%manure_nitrate_to_soil_col(i)  = value_column
+          this%fert_nitrate_to_soil_col(i)    = value_column
+          this%canopy_to_soil_col(i)        = value_column
+          this%nox_nitrify_total_col(i)     = value_column
+          this%nox_denitrify_total_col(i)   = value_column
+          this%n2o_nitrify_total_col(i)     = value_column
+          this%n2o_denitrify_total_col(i)   = value_column
+          this%nox_total_col(i)             = value_column 
+          this%n2o_total_col(i)             = value_column
+          this%n2_total_col(i)              = value_column
+       end do
+    end if
 
     do k = 1, ndecomp_pools
        do fi = 1,num_column
@@ -1051,6 +1624,10 @@ contains
           this%decomp_npools_leached_col(i,k) = value_column
        end do
     end do
+   
+    if(use_soil_matrixcn)then
+       call this%matrix_Ninput%SetValueV_scaler(num_column,filter_column(1:num_column),value_column)
+    end if
 
     do k = 1, ndecomp_pools
        do j = 1, nlevdecomp_full
@@ -1097,7 +1674,7 @@ contains
   end subroutine SetValues
 
   !-----------------------------------------------------------------------
-  subroutine Summary(this, bounds, num_soilc, filter_soilc)
+  subroutine Summary(this, bounds, num_bgc_soilc, filter_bgc_soilc)
     !
     ! !USES:
     use clm_varpar , only: nlevdecomp, ndecomp_cascade_transitions,ndecomp_pools
@@ -1106,16 +1683,16 @@ contains
     ! !ARGUMENTS:
     class (soilbiogeochem_nitrogenflux_type) :: this
     type(bounds_type) , intent(in) :: bounds  
-    integer           , intent(in) :: num_soilc       ! number of soil columns in filter
-    integer           , intent(in) :: filter_soilc(:) ! filter for soil columns
+    integer           , intent(in) :: num_bgc_soilc       ! number of soil columns in filter
+    integer           , intent(in) :: filter_bgc_soilc(:) ! filter for soil columns
     !
     ! !LOCAL VARIABLES:
     integer  :: c,j,k,l   ! indices
     integer  :: fc        ! filter indices
     !-----------------------------------------------------------------------
 
-    do fc = 1,num_soilc
-       c = filter_soilc(fc)
+    do fc = 1,num_bgc_soilc
+       c = filter_bgc_soilc(fc)
        this%denit_col(c) = 0._r8
        this%supplement_to_sminn_col(c) = 0._r8
        this%som_n_leached_col(c)       = 0._r8
@@ -1124,8 +1701,8 @@ contains
     ! vertically integrate decomposing N cascade fluxes and soil mineral N fluxes associated with decomposition cascade
     do k = 1, ndecomp_cascade_transitions
        do j = 1,nlevdecomp
-          do fc = 1,num_soilc
-             c = filter_soilc(fc)
+          do fc = 1,num_bgc_soilc
+             c = filter_bgc_soilc(fc)
 
              this%decomp_cascade_ntransfer_col(c,k) = &
                   this%decomp_cascade_ntransfer_col(c,k) + &
@@ -1143,8 +1720,8 @@ contains
        ! vertically integrate each denitrification flux
        do l = 1, ndecomp_cascade_transitions
           do j = 1, nlevdecomp
-             do fc = 1,num_soilc
-                c = filter_soilc(fc)
+             do fc = 1,num_bgc_soilc
+                c = filter_bgc_soilc(fc)
                 this%sminn_to_denit_decomp_cascade_col(c,l) = &
                      this%sminn_to_denit_decomp_cascade_col(c,l) + &
                      this%sminn_to_denit_decomp_cascade_vr_col(c,j,l) * dzsoi_decomp(j)
@@ -1154,8 +1731,8 @@ contains
 
        ! vertically integrate bulk denitrification and  leaching flux
        do j = 1, nlevdecomp
-          do fc = 1,num_soilc
-             c = filter_soilc(fc)
+          do fc = 1,num_bgc_soilc
+             c = filter_bgc_soilc(fc)
              this%sminn_to_denit_excess_col(c) = &
                   this%sminn_to_denit_excess_col(c) + &
                   this%sminn_to_denit_excess_vr_col(c,j) * dzsoi_decomp(j)
@@ -1168,16 +1745,16 @@ contains
 
        ! total N denitrification (DENIT)
        do l = 1, ndecomp_cascade_transitions
-          do fc = 1,num_soilc
-             c = filter_soilc(fc)
+          do fc = 1,num_bgc_soilc
+             c = filter_bgc_soilc(fc)
              this%denit_col(c) = &
                   this%denit_col(c) + &
                   this%sminn_to_denit_decomp_cascade_col(c,l)
           end do
        end do
 
-       do fc = 1,num_soilc
-          c = filter_soilc(fc)
+       do fc = 1,num_bgc_soilc
+          c = filter_bgc_soilc(fc)
           this%denit_col(c) =  &
                this%denit_col(c) + &
                this%sminn_to_denit_excess_col(c)
@@ -1187,8 +1764,8 @@ contains
 
        ! vertically integrate NO3 NH4 N2O fluxes and pools
        do j = 1, nlevdecomp
-          do fc = 1,num_soilc
-             c = filter_soilc(fc)
+          do fc = 1,num_bgc_soilc
+             c = filter_bgc_soilc(fc)
 
              ! nitrification and denitrification fluxes
              this%f_nit_col(c) = &
@@ -1215,6 +1792,21 @@ contains
                   this%f_n2o_denit_col(c) + &
                   this%f_n2o_denit_vr_col(c,j) * dzsoi_decomp(j)
 
+             this%f_nox_nit_col(c) = &
+                  this%f_nox_nit_col(c) + &
+                  this%f_nox_nit_vr_col(c,j) * dzsoi_decomp(j)
+
+             this%f_nox_denit_col(c) = &
+                  this%f_nox_denit_col(c) + &
+                  this%f_nox_denit_vr_col(c,j) * dzsoi_decomp(j)
+
+             this%f_n2_denit_col(c) = &
+                  this%f_n2_denit_col(c) + &
+                  this%f_n2_denit_vr_col(c,j) * dzsoi_decomp(j)
+
+             this%f_canopy_to_soil_col(c) = &
+                  this%f_canopy_to_soil_col(c) + &
+                  this%f_canopy_to_soil_vr_col(c,j) * dzsoi_decomp(j)
              ! leaching/runoff flux
              this%smin_no3_leached_col(c) = &
                   this%smin_no3_leached_col(c) + &
@@ -1227,8 +1819,8 @@ contains
           end do
        end do
 
-       do fc = 1,num_soilc
-          c = filter_soilc(fc)
+       do fc = 1,num_bgc_soilc
+          c = filter_bgc_soilc(fc)
           this%denit_col(c) = this%f_denit_col(c)
        end do
 
@@ -1236,8 +1828,8 @@ contains
 
     ! supplementary N supplement_to_sminn
     do j = 1, nlevdecomp
-       do fc = 1,num_soilc
-          c = filter_soilc(fc)
+       do fc = 1,num_bgc_soilc
+          c = filter_bgc_soilc(fc)
           this%supplement_to_sminn_col(c) = &
                this%supplement_to_sminn_col(c) + &
                this%supplement_to_sminn_vr_col(c,j) * dzsoi_decomp(j)
@@ -1246,22 +1838,22 @@ contains
 
     ! add up all vertical transport tendency terms and calculate total som leaching loss as the sum of these
     do l = 1, ndecomp_pools
-       do fc = 1,num_soilc
-          c = filter_soilc(fc)
+       do fc = 1,num_bgc_soilc
+          c = filter_bgc_soilc(fc)
           this%decomp_npools_leached_col(c,l) = 0._r8
        end do
 
        do j = 1, nlevdecomp
-          do fc = 1,num_soilc
-             c = filter_soilc(fc)
+          do fc = 1,num_bgc_soilc
+             c = filter_bgc_soilc(fc)
              this%decomp_npools_leached_col(c,l) = &
                   this%decomp_npools_leached_col(c,l) + &
                   this%decomp_npools_transport_tendency_col(c,j,l) * dzsoi_decomp(j)
           end do
        end do
 
-       do fc = 1,num_soilc
-          c = filter_soilc(fc)
+       do fc = 1,num_bgc_soilc
+          c = filter_bgc_soilc(fc)
           this%som_n_leached_col(c) = &
                this%som_n_leached_col(c) + &
                this%decomp_npools_leached_col(c,l)

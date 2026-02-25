@@ -1,7 +1,5 @@
 module initGridCellsMod
 
-#include "shr_assert.h"
-
   !-----------------------------------------------------------------------
   ! !DESCRIPTION:
   ! Initializes sub-grid mapping for each land grid cell. This module handles the high-
@@ -18,9 +16,9 @@ module initGridCellsMod
   use shr_log_mod    , only : errMsg => shr_log_errMsg
   use spmdMod        , only : masterproc,iam
   use abortutils     , only : endrun
-  use clm_varctl     , only : iulog
+  use clm_varctl     , only : iulog, use_fates, use_fates_sp
   use clm_varcon     , only : namep, namec, namel, nameg
-  use decompMod      , only : bounds_type, ldecomp
+  use decompMod      , only : bounds_type
   use GridcellType   , only : grc                
   use LandunitType   , only : lun                
   use ColumnType     , only : col                
@@ -39,7 +37,7 @@ module initGridCellsMod
   ! !PRIVATE MEMBER FUNCTIONS:
   private set_landunit_veg_compete
   private set_landunit_wet_lake
-  private set_landunit_ice_mec
+  private set_landunit_ice
   private set_landunit_crop_noncompete
   private set_landunit_urban
 
@@ -50,7 +48,7 @@ module initGridCellsMod
 contains
 
   !------------------------------------------------------------------------
-  subroutine initGridcells(glc_behavior)
+  subroutine initGridcells(bounds_clump, glc_behavior)
     !
     ! !DESCRIPTION: 
     ! Initialize sub-grid mapping and allocates space for derived type hierarchy.
@@ -58,21 +56,18 @@ contains
     !
     ! !USES
     use domainMod         , only : ldomain
-    use decompMod         , only : get_proc_bounds, get_clump_bounds, get_proc_clumps
     use subgridWeightsMod , only : compute_higher_order_weights
-    use landunit_varcon   , only : istsoil, istwet, istdlak, istice_mec
+    use landunit_varcon   , only : istsoil, istwet, istdlak, istice
     use landunit_varcon   , only : isturb_tbd, isturb_hd, isturb_md, istcrop
     use clm_varctl        , only : use_fates
     use shr_const_mod     , only : SHR_CONST_PI
     !
     ! !ARGUMENTS:
+    type(bounds_type)      , intent(in) :: bounds_clump
     type(glc_behavior_type), intent(in) :: glc_behavior
     !
     ! !LOCAL VARIABLES:
     integer :: nc,li,ci,pi,gdc      ! indices
-    integer :: nclumps              ! number of clumps on this processor
-    type(bounds_type) :: bounds_proc
-    type(bounds_type) :: bounds_clump
     !------------------------------------------------------------------------
 
     ! Notes about how this routine is arranged, and its implications for the arrangement
@@ -119,98 +114,86 @@ contains
     ! Column:        1   1   2   2   3   3   4   4   5   5   6   6   
     ! Cohort:        1   2   1   2   1   2   1   2   1   2   1   2
 
-    nclumps = get_proc_clumps()
+    ! For each land gridcell on global grid determine landunit, column and patch properties
+    
+    li = bounds_clump%begl-1
+    ci = bounds_clump%begc-1
+    pi = bounds_clump%begp-1
 
-    ! FIX(SPM,032414) add private vars for cohort and perhaps patch dimension
-    !$OMP PARALLEL DO PRIVATE (nc, bounds_clump, li, ci, pi, gdc)
-    do nc = 1, nclumps
+    ! Determine naturally vegetated landunit
+    do gdc = bounds_clump%begg,bounds_clump%endg
+       call set_landunit_veg_compete(               &
+            ltype=istsoil, gi=gdc, li=li, ci=ci, pi=pi)
+    end do
 
-       call get_clump_bounds(nc, bounds_clump)
+    ! Determine crop landunit
+    do gdc = bounds_clump%begg,bounds_clump%endg
+       call set_landunit_crop_noncompete(           &
+            ltype=istcrop, gi=gdc, li=li, ci=ci, pi=pi)
+    end do
 
-       ! For each land gridcell on global grid determine landunit, column and patch properties
-       
-       li = bounds_clump%begl-1
-       ci = bounds_clump%begc-1
-       pi = bounds_clump%begp-1
-
-       ! Determine naturally vegetated landunit
-       do gdc = bounds_clump%begg,bounds_clump%endg
-          call set_landunit_veg_compete(               &
-               ltype=istsoil, gi=gdc, li=li, ci=ci, pi=pi)
-       end do
-
-       ! Determine crop landunit
-       do gdc = bounds_clump%begg,bounds_clump%endg
-          call set_landunit_crop_noncompete(           &
-               ltype=istcrop, gi=gdc, li=li, ci=ci, pi=pi)
-       end do
-
-       ! Determine urban tall building district landunit
-       do gdc = bounds_clump%begg,bounds_clump%endg
-          call set_landunit_urban( &
-               ltype=isturb_tbd, gi=gdc, li=li, ci=ci, pi=pi)
-
-       end do
-
-       ! Determine urban high density landunit
-       do gdc = bounds_clump%begg,bounds_clump%endg
-          call set_landunit_urban( &
-               ltype=isturb_hd, gi=gdc, li=li, ci=ci, pi=pi)
-       end do
-
-       ! Determine urban medium density landunit
-       do gdc = bounds_clump%begg,bounds_clump%endg
-          call set_landunit_urban( &
-               ltype=isturb_md, gi=gdc, li=li, ci=ci, pi=pi)
-       end do
-
-       ! Determine lake, wetland and glacier landunits 
-       do gdc = bounds_clump%begg,bounds_clump%endg
-          call set_landunit_wet_lake(              &
-               ltype=istdlak, gi=gdc, li=li, ci=ci, pi=pi)
-       end do
-
-       do gdc = bounds_clump%begg,bounds_clump%endg
-          call set_landunit_wet_lake(              &
-               ltype=istwet, gi=gdc, li=li, ci=ci, pi=pi)
-       end do
-
-       do gdc = bounds_clump%begg,bounds_clump%endg
-          call set_landunit_ice_mec( &
-               glc_behavior = glc_behavior, &
-               ltype=istice_mec, gi=gdc, li=li, ci=ci, pi=pi)
-       end do
-
-       ! Ensure that we have set the expected number of patchs, cols and landunits for this clump
-       SHR_ASSERT(li == bounds_clump%endl, errMsg(sourcefile, __LINE__))
-       SHR_ASSERT(ci == bounds_clump%endc, errMsg(sourcefile, __LINE__))
-       SHR_ASSERT(pi == bounds_clump%endp, errMsg(sourcefile, __LINE__))
-
-       ! Set some other gridcell-level variables
-
-       do gdc = bounds_clump%begg,bounds_clump%endg
-          grc%gindex(gdc) = ldecomp%gdc2glo(gdc)
-          grc%area(gdc)   = ldomain%area(gdc)
-          grc%latdeg(gdc) = ldomain%latc(gdc) 
-          grc%londeg(gdc) = ldomain%lonc(gdc) 
-          grc%lat(gdc)    = grc%latdeg(gdc) * SHR_CONST_PI/180._r8  
-          grc%lon(gdc)    = grc%londeg(gdc) * SHR_CONST_PI/180._r8
-       enddo
-
-       ! Fill in subgrid datatypes
-
-       call clm_ptrs_compdown(bounds_clump)
-
-       ! By putting this check within the loop over clumps, we ensure that (for example)
-       ! if a clump is responsible for landunit L, then that same clump is also
-       ! responsible for all columns and patchs in L.
-       call clm_ptrs_check(bounds_clump)
-
-       ! Set patch%wtlunit, patch%wtgcell and col%wtgcell
-       call compute_higher_order_weights(bounds_clump)
+    ! Determine urban tall building district landunit
+    do gdc = bounds_clump%begg,bounds_clump%endg
+       call set_landunit_urban( &
+            ltype=isturb_tbd, gi=gdc, li=li, ci=ci, pi=pi)
 
     end do
-    !$OMP END PARALLEL DO
+
+    ! Determine urban high density landunit
+    do gdc = bounds_clump%begg,bounds_clump%endg
+       call set_landunit_urban( &
+            ltype=isturb_hd, gi=gdc, li=li, ci=ci, pi=pi)
+    end do
+
+    ! Determine urban medium density landunit
+    do gdc = bounds_clump%begg,bounds_clump%endg
+       call set_landunit_urban( &
+            ltype=isturb_md, gi=gdc, li=li, ci=ci, pi=pi)
+    end do
+
+    ! Determine lake, wetland and glacier landunits 
+    do gdc = bounds_clump%begg,bounds_clump%endg
+       call set_landunit_wet_lake(              &
+            ltype=istdlak, gi=gdc, li=li, ci=ci, pi=pi)
+    end do
+
+    do gdc = bounds_clump%begg,bounds_clump%endg
+       call set_landunit_wet_lake(              &
+            ltype=istwet, gi=gdc, li=li, ci=ci, pi=pi)
+    end do
+
+    do gdc = bounds_clump%begg,bounds_clump%endg
+       call set_landunit_ice( &
+            glc_behavior = glc_behavior, &
+            ltype=istice, gi=gdc, li=li, ci=ci, pi=pi)
+    end do
+
+    ! Ensure that we have set the expected number of patchs, cols and landunits for this clump
+    SHR_ASSERT_FL(li == bounds_clump%endl, sourcefile, __LINE__)
+    SHR_ASSERT_FL(ci == bounds_clump%endc, sourcefile, __LINE__)
+    SHR_ASSERT_FL(pi == bounds_clump%endp, sourcefile, __LINE__)
+
+    ! Set some other gridcell-level variables
+
+    do gdc = bounds_clump%begg,bounds_clump%endg
+       grc%area(gdc)   = ldomain%area(gdc)
+       grc%latdeg(gdc) = ldomain%latc(gdc) 
+       grc%londeg(gdc) = ldomain%lonc(gdc) 
+       grc%lat(gdc)    = grc%latdeg(gdc) * SHR_CONST_PI/180._r8  
+       grc%lon(gdc)    = grc%londeg(gdc) * SHR_CONST_PI/180._r8
+    enddo
+
+    ! Fill in subgrid datatypes
+
+    call clm_ptrs_compdown(bounds_clump)
+
+    ! By putting this check within the loop over clumps, we ensure that (for example)
+    ! if a clump is responsible for landunit L, then that same clump is also
+    ! responsible for all columns and patchs in L.
+    call clm_ptrs_check(bounds_clump)
+
+    ! Set patch%wtlunit, patch%wtgcell and col%wtgcell
+    call compute_higher_order_weights(bounds_clump)
 
   end subroutine initGridcells
 
@@ -222,8 +205,8 @@ contains
     !
     ! !USES
     use clm_instur, only : wt_lunit, wt_nat_patch
-    use subgridMod, only : subgrid_get_info_natveg
-    use clm_varpar, only : numpft, maxpatch_pft, natpft_lb, natpft_ub
+    use subgridMod, only : subgrid_get_info_natveg, natveg_patch_exists
+    use clm_varpar, only : natpft_lb, natpft_ub, natpft_size
     !
     ! !ARGUMENTS:
     integer , intent(in)    :: ltype             ! landunit type
@@ -233,12 +216,16 @@ contains
     integer , intent(inout) :: pi                ! patch index
     !
     ! !LOCAL VARIABLES:
-    integer  :: m                                ! index
+    integer  :: m, ci2                           ! index
     integer  :: npatches                         ! number of patches in landunit
     integer  :: ncols
     integer  :: nlunits
-    integer  :: pitype                           ! patch itype
+    integer  :: npatches_added                   ! number of patches actually added
+    integer  :: ncols_added                      ! number of columns actually added
+    integer  :: nlunits_added                    ! number of landunits actually added
     real(r8) :: wtlunit2gcell                    ! landunit weight in gridcell
+    real(r8) :: wtcol2lunit                      ! column weight in landunit
+    real(r8) :: p_wt                             ! patch weight (0-1)
     !------------------------------------------------------------------------
 
     ! Set decomposition properties
@@ -247,19 +234,53 @@ contains
           npatches=npatches, ncols=ncols, nlunits=nlunits)
     wtlunit2gcell = wt_lunit(gi, ltype)
 
-    if (npatches > 0) then
-       call add_landunit(li=li, gi=gi, ltype=ltype, wtgcell=wtlunit2gcell)
-       
-       ! Assume one column on the landunit
-       call add_column(ci=ci, li=li, ctype=1, wtlunit=1.0_r8)
+    nlunits_added = 0
+    ncols_added = 0
+    npatches_added = 0
 
-       do m = natpft_lb,natpft_ub
-          call add_patch(pi=pi, ci=ci, ptype=m, wtcol=wt_nat_patch(gi,m))
+    if (nlunits > 0) then
+       call add_landunit(li=li, gi=gi, ltype=ltype, wtgcell=wtlunit2gcell)
+       nlunits_added = nlunits_added + 1
+
+       ! Potentially create multiple columns (e.g., for hillslope hydrology), but each
+       ! with the same PFT breakdown.
+       !
+       ! Set column weight arbitrarily for now. If we have multiple columns because we're
+       ! using hillslope hydrology, then col%wtlunit will be modified in InitHillslope.
+       wtcol2lunit = 1.0_r8/real(ncols,r8)
+       do ci2 = 1,ncols
+          call add_column(ci=ci, li=li, ctype=1, wtlunit=wtcol2lunit)
+          ncols_added = ncols_added + 1
+
+          ! For FATES: the total number of patches may not match what is in the surface
+          ! file, and therefor the weighting can't be used. The weightings in
+          ! wt_nat_patch may be meaningful (like with fixed biogeography), but they
+          ! they need a mapping table to connect to the allocated patches (in fates)
+          ! so the wt_nat_patch array is not applicable to these area weights
+          ! A subsequent call, via the clmfates interface will update these weights
+          ! by using said mapping table
+
+          do m = natpft_lb,natpft_ub
+             if (natveg_patch_exists(gi, m)) then
+                if(use_fates .and. .not.use_fates_sp)then
+                   p_wt = 1.0_r8/real(natpft_size,r8)
+                else
+                   p_wt = wt_nat_patch(gi,m)
+                end if
+                call add_patch(pi=pi, ci=ci, ptype=m, wtcol=p_wt)
+                npatches_added = npatches_added + 1
+             end if
+          end do
        end do
     end if
 
+    SHR_ASSERT_FL(nlunits_added == nlunits, sourcefile, __LINE__)
+    SHR_ASSERT_FL(ncols_added == ncols, sourcefile, __LINE__)
+    SHR_ASSERT_FL(npatches_added == npatches, sourcefile, __LINE__)
+
   end subroutine set_landunit_veg_compete
-  
+
+
   !------------------------------------------------------------------------
   subroutine set_landunit_wet_lake (ltype, gi, li, ci, pi)
     !
@@ -324,16 +345,16 @@ contains
   end subroutine set_landunit_wet_lake
 
   !-----------------------------------------------------------------------
-  subroutine set_landunit_ice_mec(glc_behavior, ltype, gi, li, ci, pi)
+  subroutine set_landunit_ice(glc_behavior, ltype, gi, li, ci, pi)
     !
     ! !DESCRIPTION:
-    ! Initialize glacier_mec landunits
+    ! Initialize glacier landunits
     !
     ! !USES:
-    use clm_varpar      , only : maxpatch_glcmec
+    use clm_varpar      , only : maxpatch_glc
     use clm_instur      , only : wt_lunit, wt_glc_mec
-    use landunit_varcon , only : istice_mec
-    use column_varcon   , only : icemec_class_to_col_itype
+    use landunit_varcon , only : istice
+    use column_varcon   , only : ice_class_to_col_itype
     use subgridMod      , only : subgrid_get_info_glacier_mec
     use pftconMod       , only : noveg
     !
@@ -356,15 +377,15 @@ contains
     logical  :: type_is_dynamic
 
     ! We don't have a true atm_topo value at the point of this call, so arbitrarily use
-    ! 0. This will put glc_mec in elevation class 1 in some places where it should
+    ! 0. This will put glc in elevation class 1 in some places where it should
     ! actually be in a higher elevation class, but that will be adjusted in the run loop
     ! (or upon reading the restart file).
     real(r8), parameter :: atm_topo = 0._r8
 
-    character(len=*), parameter :: subname = 'set_landunit_ice_mec'
+    character(len=*), parameter :: subname = 'set_landunit_ice'
     !-----------------------------------------------------------------------
 
-    SHR_ASSERT(ltype == istice_mec, errMsg(sourcefile, __LINE__))
+    SHR_ASSERT_FL(ltype == istice, sourcefile, __LINE__)
 
     call subgrid_get_info_glacier_mec(gi, atm_topo, glc_behavior, &
          npatches=npatches, ncols=ncols, nlunits=nlunits)
@@ -383,11 +404,11 @@ contains
        ! balance in each elevation class wherever the SMB is needed.
        
        type_is_dynamic = glc_behavior%cols_have_dynamic_type(gi)
-       do m = 1, maxpatch_glcmec
-          call glc_behavior%glc_mec_col_exists(gi = gi, elev_class = m, atm_topo = atm_topo, &
+       do m = 1, maxpatch_glc
+          call glc_behavior%glc_col_exists(gi = gi, elev_class = m, atm_topo = atm_topo, &
                exists = col_exists, col_wt_lunit = wtcol2lunit)
           if (col_exists) then
-             call add_column(ci=ci, li=li, ctype=icemec_class_to_col_itype(m), &
+             call add_column(ci=ci, li=li, ctype=ice_class_to_col_itype(m), &
                   wtlunit=wtcol2lunit, type_is_dynamic=type_is_dynamic)
              call add_patch(pi=pi, ci=ci, ptype=noveg, wtcol=1.0_r8)
           endif
@@ -397,7 +418,7 @@ contains
        call endrun(msg=subname//' ERROR: expect 0 or 1 landunits')
     end if
 
-  end subroutine set_landunit_ice_mec
+  end subroutine set_landunit_ice
 
   !------------------------------------------------------------------------
 
@@ -415,7 +436,7 @@ contains
     use clm_instur      , only : wt_lunit, wt_cft
     use landunit_varcon , only : istcrop, istsoil
     use subgridMod      , only : subgrid_get_info_crop, crop_patch_exists
-    use clm_varpar      , only : maxpatch_pft, cft_lb, cft_ub
+    use clm_varpar      , only : cft_lb, cft_ub
     use clm_varctl      , only : create_crop_landunit
     !
     ! !ARGUMENTS:
@@ -431,6 +452,9 @@ contains
     integer  :: npatches                         ! number of pfts in landunit
     integer  :: ncols
     integer  :: nlunits
+    integer  :: npatches_added                   ! number of patches actually added
+    integer  :: ncols_added                      ! number of columns actually added
+    integer  :: nlunits_added                    ! number of landunits actually added
     real(r8) :: wtlunit2gcell                    ! landunit weight in gridcell
     !------------------------------------------------------------------------
 
@@ -439,6 +463,10 @@ contains
     call subgrid_get_info_crop(gi, &
          npatches=npatches, ncols=ncols, nlunits=nlunits)
     wtlunit2gcell = wt_lunit(gi, ltype)
+
+    nlunits_added = 0
+    ncols_added = 0
+    npatches_added = 0
 
     if (nlunits > 0) then
 
@@ -455,6 +483,7 @@ contains
        end if
 
        call add_landunit(li=li, gi=gi, ltype=my_ltype, wtgcell=wtlunit2gcell)
+       nlunits_added = nlunits_added + 1
        
        ! Set column and patch properties for this landunit 
        ! (each column has its own pft)
@@ -462,12 +491,18 @@ contains
        do cft = cft_lb, cft_ub
           if (crop_patch_exists(gi, cft)) then
              call add_column(ci=ci, li=li, ctype=((istcrop*100) + cft), wtlunit=wt_cft(gi,cft))
+             ncols_added = ncols_added + 1
              call add_patch(pi=pi, ci=ci, ptype=cft, wtcol=1.0_r8)
+             npatches_added = npatches_added + 1
           end if
        end do
 
     end if
-       
+
+    SHR_ASSERT_FL(nlunits_added == nlunits, sourcefile, __LINE__)
+    SHR_ASSERT_FL(ncols_added == ncols, sourcefile, __LINE__)
+    SHR_ASSERT_FL(npatches_added == npatches, sourcefile, __LINE__)
+
   end subroutine set_landunit_crop_noncompete
 
   !------------------------------------------------------------------------------
@@ -486,7 +521,6 @@ contains
     use subgridMod      , only : subgrid_get_info_urban_tbd, subgrid_get_info_urban_hd
     use subgridMod      , only : subgrid_get_info_urban_md
     use UrbanParamsType , only : urbinp
-    use decompMod       , only : ldecomp
     use pftconMod       , only : noveg
     !
     ! !ARGUMENTS:
@@ -527,13 +561,13 @@ contains
        call endrun(msg=errMsg(sourcefile, __LINE__))
     end select
 
-    wtlunit2gcell = wt_lunit(gi, ltype)
-
-    n = ltype - isturb_MIN + 1
-    wtlunit_roof = urbinp%wtlunit_roof(gi,n)
-    wtroad_perv  = urbinp%wtroad_perv(gi,n)
-
     if (npatches > 0) then
+
+       wtlunit2gcell = wt_lunit(gi, ltype)
+
+       n = ltype - isturb_MIN + 1
+       wtlunit_roof = urbinp%wtlunit_roof(gi,n)
+       wtroad_perv  = urbinp%wtroad_perv(gi,n)
 
        call add_landunit(li=li, gi=gi, ltype=ltype, wtgcell=wtlunit2gcell)
 

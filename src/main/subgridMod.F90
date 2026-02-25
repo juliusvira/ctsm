@@ -11,13 +11,13 @@ module subgridMod
   ! !USES:
 #include "shr_assert.h"
   use shr_kind_mod   , only : r8 => shr_kind_r8
-  use shr_log_mod    , only : errMsg => shr_log_errMsg
   use spmdMod        , only : masterproc
   use abortutils     , only : endrun
   use clm_varctl     , only : iulog
-  use clm_instur     , only : wt_lunit, urban_valid, wt_cft
+  use clm_instur     , only : wt_lunit, wt_nat_patch, urban_valid, wt_cft
+  use landunit_varcon, only : istcrop, istdlak, istwet, isturb_tbd, isturb_hd, isturb_md
   use glcBehaviorMod , only : glc_behavior_type
-  use FatesInterfaceMod, only : fates_maxElementsPerSite
+  use FatesInterfaceTypesMod, only : fates_maxElementsPerSite
 
   implicit none
   private   
@@ -28,6 +28,7 @@ module subgridMod
 
   ! Routines to get info for each landunit:
   public :: subgrid_get_info_natveg
+  public :: natveg_patch_exists ! returns true if the given natural veg patch should be created in memory
   public :: subgrid_get_info_cohort
   public :: subgrid_get_info_urban_tbd
   public :: subgrid_get_info_urban_hd
@@ -37,7 +38,9 @@ module subgridMod
   public :: subgrid_get_info_glacier_mec
   public :: subgrid_get_info_crop
   public :: crop_patch_exists ! returns true if the given crop patch should be created in memory
-
+  public :: lake_landunit_exists ! returns true if the lake landunit should be created in memory
+  public :: urban_landunit_exists ! returns true if the urban landunit should be created in memory
+  
   ! !PRIVATE MEMBER FUNCTIONS:
   private :: subgrid_get_info_urban
 
@@ -72,6 +75,8 @@ contains
     ! atm_topo is arbitrary for the sake of getting these counts. We don't have a true
     ! atm_topo value at the point of this call, so use 0.
     real(r8), parameter :: atm_topo = 0._r8
+
+
     !------------------------------------------------------------------------------
 
     npatches = 0
@@ -81,6 +86,11 @@ contains
 
     call subgrid_get_info_natveg(gi, npatches_temp, ncols_temp, nlunits_temp)
     call accumulate_counters()
+
+    ! call this after natveg call because we allocate space for
+    ! FATES cohorts based on the number of naturally vegetated columns
+    ! and nothing else
+    call subgrid_get_info_cohort(gi, ncols_temp, ncohorts)
 
     call subgrid_get_info_urban_tbd(gi, npatches_temp, ncols_temp, nlunits_temp)
     call accumulate_counters()
@@ -104,8 +114,6 @@ contains
     call subgrid_get_info_crop(gi, npatches_temp, ncols_temp, nlunits_temp)
     call accumulate_counters()
    
-    call subgrid_get_info_cohort(gi,ncohorts)
-
   contains
     subroutine accumulate_counters
       ! Accumulate running sums of patches, columns and landunits.
@@ -127,35 +135,106 @@ contains
     ! Obtain properties for natural vegetated landunit in this grid cell
     !
     ! !USES
-    use clm_varpar, only : natpft_size
+    use clm_varpar, only : natpft_lb, natpft_ub
+    use clm_instur, only : ncolumns_hillslope
+    use clm_varctl, only : use_hillslope
     !
     ! !ARGUMENTS:
     integer, intent(in)  :: gi        ! grid cell index
+
     integer, intent(out) :: npatches  ! number of nat veg patches in this grid cell
     integer, intent(out) :: ncols     ! number of nat veg columns in this grid cell
     integer, intent(out) :: nlunits   ! number of nat veg landunits in this grid cell
     !
     ! !LOCAL VARIABLES:
+    integer :: pft  ! plant functional type index
 
     character(len=*), parameter :: subname = 'subgrid_get_info_natveg'
     !-----------------------------------------------------------------------
 
-    ! To support dynamic landunits, we have a naturally vegetated landunit in every grid
-    ! cell, because it might need to come into existence even if its weight is 0 at the
-    ! start of the run. And to support transient patches or dynamic vegetation, we always
-    ! allocate space for ALL patches on this landunit.
+    npatches = 0
 
-    npatches = natpft_size
+    do pft = natpft_lb, natpft_ub
+       if (natveg_patch_exists(gi, pft)) then
+          npatches = npatches + 1
+       end if
+    end do
 
-    ! Assume that the vegetated landunit has one column
-    nlunits = 1
-    ncols = 1
+    if (npatches > 0) then
+       nlunits = 1
+       if (use_hillslope) then
+          ! ensure ncols is > 0
+          ncols = max(ncolumns_hillslope(gi),1)
+       else
+          ncols = 1
+       endif
+       ! Assume that each PFT present in the grid cell is present in every column
+       npatches = ncols*npatches
+
+    else
+       ! As noted in natveg_patch_exists, we expect a naturally vegetated landunit in
+       ! every grid cell. This means that npatches should be at least 1 in every grid
+       ! cell. If we find that isn't true, abort.
+       write(iulog,*) 'Expect at least one natural veg patch in every grid cell'
+       write(iulog,*) 'Found 0 for gi = ', gi
+       call endrun(subname//' ERROR: Expect at least one natural veg patch in every grid cell')
+    end if
 
   end subroutine subgrid_get_info_natveg
 
+  !-----------------------------------------------------------------------
+  function natveg_patch_exists(gi, pft) result(exists)
+    !
+    ! !DESCRIPTION:
+    ! Returns true if a patch should be created in memory for the given natural veg PFT
+    ! in this grid cell.
+    !
+    ! !USES:
+    use clm_varpar, only : natpft_lb, natpft_ub
+    use clm_varctl, only : use_cndv, use_fates
+    use dynSubgridControlMod, only : get_do_transient_pfts
+    !
+    ! !ARGUMENTS:
+    logical :: exists  ! function result
+    integer, intent(in) :: gi  ! grid cell index
+    integer, intent(in) :: pft ! plant functional type
+    !
+    ! !LOCAL VARIABLES:
+
+    character(len=*), parameter :: subname = 'natveg_patch_exists'
+    !-----------------------------------------------------------------------
+
+    SHR_ASSERT_FL(pft >= natpft_lb, sourcefile, __LINE__)
+    SHR_ASSERT_FL(pft <= natpft_ub, sourcefile, __LINE__)
+
+    if (get_do_transient_pfts() .or. use_cndv .or. use_fates) then
+       ! To support transient PFTS and dynamic vegetation cases, we have all possible PFTs
+       ! in every grid cell, because they might need to come into existence even if their
+       ! weight is 0 at the start of the run. (Similarly for FATES, but there patches do
+       ! not correspond to PFTs.)
+       exists = .true.
+
+    else
+       ! For a non-transient PFT/dynamic-veg run: We still have a naturally vegetated
+       ! landunit in every grid cell, because this is needed to support any aspect of
+       ! dynamic landunits, as well as to provide forcings for a GLC model. So we don't
+       ! take into account the landunit's weight on the gridcell in determining whether to
+       ! allocate memory. However, we only allocate memory for patches that actually exist
+       ! on this landunit. (This will require running init_interp when changing between a
+       ! transient run and a non-transient run.)
+       if (wt_nat_patch(gi, pft) > 0.0_r8) then
+          exists = .true.
+       else
+          exists = .false.
+       end if
+    end if
+
+  end function natveg_patch_exists
+
+
   ! -----------------------------------------------------------------------------
 
-  subroutine subgrid_get_info_cohort(gi, ncohorts)
+  subroutine subgrid_get_info_cohort(gi, ncols, ncohorts)
     !
     ! !DESCRIPTION:
     ! Obtain cohort counts per each gridcell.
@@ -165,6 +244,7 @@ contains
     !
     ! !ARGUMENTS:
     integer, intent(in)  :: gi        ! grid cell index
+    integer, intent(in)  :: ncols     ! number of nat veg columns in this grid cell
     integer, intent(out) :: ncohorts  ! number of cohorts in this grid cell
     !
     ! !LOCAL VARIABLES:
@@ -183,10 +263,9 @@ contains
     ! restart vector will just be a little sparse.
     ! -------------------------------------------------------------------------
     
-    ncohorts = fates_maxElementsPerSite
+    ncohorts = ncols*fates_maxElementsPerSite
     
  end subroutine subgrid_get_info_cohort
-
 
   !-----------------------------------------------------------------------
   subroutine subgrid_get_info_urban_tbd(gi, npatches, ncols, nlunits)
@@ -205,7 +284,7 @@ contains
     character(len=*), parameter :: subname = 'subgrid_get_info_urban_tbd'
     !-----------------------------------------------------------------------
 
-    call subgrid_get_info_urban(gi, npatches, ncols, nlunits)
+    call subgrid_get_info_urban(gi, isturb_tbd, npatches, ncols, nlunits)
 
   end subroutine subgrid_get_info_urban_tbd
 
@@ -226,7 +305,7 @@ contains
     character(len=*), parameter :: subname = 'subgrid_get_info_urban_hd'
     !-----------------------------------------------------------------------
 
-    call subgrid_get_info_urban(gi, npatches, ncols, nlunits)
+    call subgrid_get_info_urban(gi, isturb_hd, npatches, ncols, nlunits)
 
   end subroutine subgrid_get_info_urban_hd
 
@@ -247,12 +326,12 @@ contains
     character(len=*), parameter :: subname = 'subgrid_get_info_urban_md'
     !-----------------------------------------------------------------------
 
-    call subgrid_get_info_urban(gi, npatches, ncols, nlunits)
+    call subgrid_get_info_urban(gi, isturb_md, npatches, ncols, nlunits)
 
   end subroutine subgrid_get_info_urban_md
 
   !-----------------------------------------------------------------------
-  subroutine subgrid_get_info_urban(gi, npatches, ncols, nlunits)
+  subroutine subgrid_get_info_urban(gi, ltype, npatches, ncols, nlunits)
     !
     ! !DESCRIPTION:
     ! Obtain properties for one of the urban landunits in this grid cell
@@ -261,24 +340,50 @@ contains
     !
     ! !USES
     use clm_varpar, only : maxpatch_urb
+    use clm_varctl, only : run_zero_weight_urban
     !
     ! !ARGUMENTS:
     integer, intent(in)  :: gi        ! grid cell index
+    integer, intent(in)  :: ltype     ! landunit type (isturb_tbd, etc.)
     integer, intent(out) :: npatches  ! number of urban patches in this grid cell, for one urban landunit
     integer, intent(out) :: ncols     ! number of urban columns in this grid cell, for one urban landunit
     integer, intent(out) :: nlunits   ! number of urban landunits in this grid cell, for one urban landunit
     !
     ! !LOCAL VARIABLES:
+    logical :: this_landunit_exists
 
     character(len=*), parameter :: subname = 'subgrid_get_info_urban'
     !-----------------------------------------------------------------------
 
-    ! To support dynamic landunits, we have all urban landunits in every grid cell that
-    ! has valid urban parameters, because they might need to come into existence even if
-    ! their weight is 0 at the start of the run. And for simplicity, we always allocate
-    ! space for ALL columns on the urban landunits.
+    ! In general, only allocate memory for urban landunits that have non-zero weight.
+    !
+    ! However, if run_zero_weight_urban is .true., then allocate memory for all urban landunits in
+    ! every grid cell that has valid urban parameters. (This is useful if you want to
+    ! know urban behavior for all potential urban areas, or - in the future - to support
+    ! transient urban areas via dynamic landunits.)
+    !
+    ! In either case, for simplicity, we always allocate space for all columns on any
+    ! allocated urban landunits.
+    
+    ! For dynamic urban: to improve efficiency, 'PCT_URBAN_MAX' is added in landuse.timeseries
+    ! that tells if any urban landunit ever grows in a given grid cell in a transient
+    ! run. The urban landunit is allocated only if PCT_URBAN_MAX is greater than 0. (#1572)
 
-    if (urban_valid(gi)) then
+    if (run_zero_weight_urban) then
+       if (urban_valid(gi)) then
+          this_landunit_exists = .true.
+       else
+          this_landunit_exists = .false.
+       end if
+    else
+      if (urban_landunit_exists(gi, ltype)) then
+         this_landunit_exists = .true.
+      else
+         this_landunit_exists = .false.
+      end if
+    end if
+
+    if (this_landunit_exists) then
        npatches = maxpatch_urb
        ncols = npatches
        nlunits = 1
@@ -288,6 +393,7 @@ contains
        nlunits = 0
     end if
 
+
   end subroutine subgrid_get_info_urban
 
   !-----------------------------------------------------------------------
@@ -295,9 +401,6 @@ contains
     !
     ! !DESCRIPTION:
     ! Obtain properties for lake landunit in this grid cell
-    !
-    ! !USES:
-    use landunit_varcon, only : istdlak
     !
     ! !ARGUMENTS:
     integer, intent(in)  :: gi        ! grid cell index
@@ -310,10 +413,10 @@ contains
     character(len=*), parameter :: subname = 'subgrid_get_info_lake'
     !-----------------------------------------------------------------------
 
-    ! We currently do NOT allow the lake landunit to expand via dynamic landunits, so we
-    ! only need to allocate space for it where its weight is currently non-zero.
-
-    if (wt_lunit(gi, istdlak) > 0.0_r8) then
+    ! We do allow the lake landunit to expand via dynamic landunits, so we
+    !  need to allocate space for where it is known that the lake unit will grow.
+    
+    if (lake_landunit_exists(gi) ) then
        npatches = 1
        ncols = 1
        nlunits = 1
@@ -330,9 +433,6 @@ contains
     !
     ! !DESCRIPTION:
     ! Obtain properties for wetland landunit in this grid cell
-    !
-    ! !USES:
-    use landunit_varcon, only : istwet
     !
     ! !ARGUMENTS:
     integer, intent(in)  :: gi        ! grid cell index
@@ -379,7 +479,7 @@ contains
     character(len=*), parameter :: subname = 'subgrid_get_info_glacier_mec'
     !-----------------------------------------------------------------------
 
-    call glc_behavior%get_num_glc_mec_subgrid(gi, atm_topo, npatches, ncols, nlunits)
+    call glc_behavior%get_num_glc_subgrid(gi, atm_topo, npatches, ncols, nlunits)
 
   end subroutine subgrid_get_info_glacier_mec
 
@@ -405,7 +505,6 @@ contains
     !-----------------------------------------------------------------------
 
     npatches = 0
-
     do cft = cft_lb, cft_ub
        if (crop_patch_exists(gi, cft)) then
           npatches = npatches + 1
@@ -436,7 +535,6 @@ contains
     use clm_varpar           , only : cft_lb, cft_ub
     use clm_varctl           , only : create_crop_landunit
     use pftconmod            , only : pftcon
-    use landunit_varcon      , only : istcrop
     use dynSubgridControlMod , only : get_do_transient_crops
     !
     ! !ARGUMENTS:
@@ -450,8 +548,8 @@ contains
     !-----------------------------------------------------------------------
 
     if (create_crop_landunit) then
-       SHR_ASSERT(cft >= cft_lb, errMsg(sourcefile, __LINE__))
-       SHR_ASSERT(cft <= cft_ub, errMsg(sourcefile, __LINE__))
+       SHR_ASSERT_FL(cft >= cft_lb, sourcefile, __LINE__)
+       SHR_ASSERT_FL(cft <= cft_ub, sourcefile, __LINE__)
 
        if (get_do_transient_crops()) then
           ! To support dynamic landunits, we have all possible crop columns in every grid
@@ -480,6 +578,91 @@ contains
 
   end function crop_patch_exists
 
+!-----------------------------------------------------------------------
+  function lake_landunit_exists(gi) result(exists)
+    !
+    ! !DESCRIPTION:
+    ! Returns true if a land unit for lakes should be created in memory
+    ! which is defined for gridcells which will grow lake, given by pct_lake_max
+    ! 
+    ! !USES:
+    use dynSubgridControlMod , only : get_do_transient_lakes
+    use clm_instur           , only : pct_lake_max
+    !
+    ! !ARGUMENTS:
+    logical :: exists  ! function result
+    integer, intent(in) :: gi  ! grid cell index
+    !
+    ! !LOCAL VARIABLES:
 
+    character(len=*), parameter :: subname = 'lake_landunit_exists'
+    !-----------------------------------------------------------------------
 
+    if (get_do_transient_lakes()) then
+       ! To support dynamic landunits, we initialise a lake land unit in
+       ! each grid cell in which there are lakes as defined by pct_lake_max
+       
+       if (pct_lake_max(gi) > 0._r8) then
+            exists = .true.
+       else
+            exists = .false.
+       end if
+        
+    else 
+        ! For a run without transient lakes, only allocate memory for lakes actually present in run)
+        if (wt_lunit(gi, istdlak) > 0.0_r8) then
+            exists = .true.
+        else
+            exists = .false.
+        end if
+    end if
+
+  end function lake_landunit_exists
+
+!-----------------------------------------------------------------------
+  function urban_landunit_exists(gi, ltype) result(exists)
+    !
+    ! !DESCRIPTION:
+    ! Returns true if a landunit for urban should be created in memory
+    ! which is defined for gridcells which will grow urban, given by pct_urban_max
+    ! 
+    ! !USES:
+    use dynSubgridControlMod , only : get_do_transient_urban
+    use clm_instur           , only : pct_urban_max
+    use landunit_varcon      , only : isturb_MIN
+    !
+    ! !ARGUMENTS:
+    logical :: exists  ! function result
+    integer, intent(in) :: gi  ! grid cell index
+    integer, intent(in) :: ltype   !landunit type (isturb_tbd, etc.)
+    !
+    ! !LOCAL VARIABLES:
+    integer :: dens_index ! urban density type index
+
+    character(len=*), parameter :: subname = 'urban_landunit_exists'
+    !-----------------------------------------------------------------------
+
+    if (get_do_transient_urban()) then
+       ! To support dynamic landunits, we initialize an urban land unit in each grid cell 
+       ! in which there are urban. This is defined by the pct_urban_max variable.
+       
+       dens_index = ltype - isturb_MIN + 1
+       if (pct_urban_max(gi,dens_index) > 0.0_r8) then
+            exists = .true.
+       else
+            exists = .false.
+       end if
+        
+    else 
+        ! For a run without transient urban, only allocate memory for urban land units
+        ! actually present in run.
+        if (wt_lunit(gi, ltype) > 0.0_r8) then
+            exists = .true.
+        else
+            exists = .false.
+        end if
+    end if
+
+  end function urban_landunit_exists
+    
 end module subgridMod

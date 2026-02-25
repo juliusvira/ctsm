@@ -1,4 +1,9 @@
-create_pFUnit_test(daylength test_daylength_exe
-  "test_daylength.pf" "")
+set (pfunit_sources
+  test_daylength.pf
+  test_compute_max_daylength.pf)
 
-target_link_libraries(test_daylength_exe clm csm_share esmf_wrf_timemgr)
+add_pfunit_ctest(Daylength
+  TEST_SOURCES "${pfunit_sources}"
+  LINK_LIBRARIES clm csm_share esmf
+  EXTRA_FINALIZE unittest_finalize_esmf
+  EXTRA_USE unittestInitializeAndFinalize)

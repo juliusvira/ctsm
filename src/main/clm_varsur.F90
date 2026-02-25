@@ -20,7 +20,7 @@ module clm_instur
   logical , pointer :: urban_valid(:)
 
   ! for natural veg landunit, weight of each patch on the landunit (adds to 1.0 on the
-  ! landunit for all all grid cells, even! those without any natural pft)
+  ! landunit for all grid cells, even those without any natural pft)
   ! (second dimension goes natpft_lb:natpft_ub)
   real(r8), pointer :: wt_nat_patch(:,:)   
 
@@ -34,12 +34,28 @@ module clm_instur
   ! (second dimension goes cft_lb:cft_ub)
   real(r8), pointer :: fert_cft(:,:)       
 
+  ! for each cft on the crop landunit, specify irrigation application
+  ! method (even non-irrigated)
+  ! (second dimension goes cft_lb:cft_ub)
+  integer,  pointer :: irrig_method(:,:)       
+
   ! for glc_mec landunits, weight of glacier in each elevation class (adds to 1.0 on the
   ! landunit for all grid cells, even those without any glacier)
   real(r8), pointer :: wt_glc_mec(:,:)   
 
   ! subgrid glacier_mec sfc elevation
   real(r8), pointer :: topo_glc_mec(:,:) 
+
+  ! whether we have lake to initialise in each grid cell
+  real(r8), pointer :: pct_lake_max(:)
+
+  ! whether we have urban to initialize in each grid cell
+  ! (second dimension goes 1:numurbl)
+  real(r8), pointer :: pct_urban_max(:,:)
+
+  ! subgrid hillslope hydrology constituents
+  integer, pointer :: ncolumns_hillslope(:)
+  
   !-----------------------------------------------------------------------
 
 end module clm_instur

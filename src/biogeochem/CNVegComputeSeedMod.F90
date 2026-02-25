@@ -7,7 +7,6 @@ module CNVegComputeSeedMod
 #include "shr_assert.h"
 
   use shr_kind_mod   , only : r8 => shr_kind_r8
-  use shr_log_mod    , only : errMsg => shr_log_errMsg
   use decompMod      , only : bounds_type
   use pftconMod      , only : pftcon, noveg
   use clm_varcon     , only : c3_r2, c4_r2, c14ratio
@@ -40,6 +39,7 @@ contains
   !-----------------------------------------------------------------------
   subroutine ComputeSeedAmounts(bounds, &
        num_soilp_with_inactive, filter_soilp_with_inactive, &
+       leafcn_t_evolving, &
        species, &
        leafc_seed, deadstemc_seed, &
        leaf_patch, leaf_storage_patch, leaf_xfer_patch, &
@@ -67,6 +67,7 @@ contains
     integer                        , intent(in) :: species                       ! which C/N species we're operating on; should be one of the values in CNSpeciesMod
     real(r8)                       , intent(in) :: leafc_seed                    ! seed amount for leaf C
     real(r8)                       , intent(in) :: deadstemc_seed                ! seed amount for deadstem C
+    real(r8)                       , intent(in) :: leafcn_t_evolving( bounds%begp: )  ! current leaf C:N (gC/gN)
     real(r8)                       , intent(in) :: leaf_patch( bounds%begp: )   ! current leaf C or N content (g/m2)
     real(r8)                       , intent(in) :: leaf_storage_patch( bounds%begp: ) ! current leaf C or N storage content (g/m2)
     real(r8)                       , intent(in) :: leaf_xfer_patch( bounds%begp: )    ! current leaf C or N xfer content (g/m2)
@@ -89,6 +90,7 @@ contains
     real(r8) :: my_leaf_seed
     real(r8) :: my_deadstem_seed
     integer  :: pft_type
+    real(r8) :: leafcn
     real(r8) :: pleaf
     real(r8) :: pstor
     real(r8) :: pxfer
@@ -99,15 +101,15 @@ contains
     begp = bounds%begp
     endp = bounds%endp
 
-    SHR_ASSERT_ALL((ubound(leaf_patch) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(leaf_storage_patch) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(leaf_xfer_patch) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(compute_here_patch) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(ignore_current_state_patch) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(seed_leaf_patch) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(seed_leaf_storage_patch) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(seed_leaf_xfer_patch) == (/endp/)), errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(seed_deadstem_patch) == (/endp/)), errMsg(sourcefile, __LINE__))
+    SHR_ASSERT_ALL_FL((ubound(leaf_patch) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(leaf_storage_patch) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(leaf_xfer_patch) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(compute_here_patch) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(ignore_current_state_patch) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(seed_leaf_patch) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(seed_leaf_storage_patch) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(seed_leaf_xfer_patch) == (/endp/)), sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(seed_deadstem_patch) == (/endp/)), sourcefile, __LINE__)
 
 
     do fp = 1, num_soilp_with_inactive
@@ -119,6 +121,7 @@ contains
           my_deadstem_seed = 0._r8
 
           pft_type = patch%itype(p)
+          leafcn = leafcn_t_evolving(p)
 
           call LeafProportions( &
                ignore_current_state = ignore_current_state_patch(p), &
@@ -132,10 +135,10 @@ contains
 
           if (pft_type /= noveg) then
              my_leaf_seed = leafc_seed * &
-                  SpeciesTypeMultiplier(species, pft_type, COMPONENT_LEAF)
+                  SpeciesTypeMultiplier(species, pft_type, leafcn, COMPONENT_LEAF)
              if (pftcon%woody(pft_type) == 1._r8) then
                 my_deadstem_seed = deadstemc_seed * &
-                     SpeciesTypeMultiplier(species, pft_type, COMPONENT_DEADWOOD)
+                     SpeciesTypeMultiplier(species, pft_type, leafcn, COMPONENT_DEADWOOD)
              end if
           end if
 
@@ -151,7 +154,7 @@ contains
 
 
   !-----------------------------------------------------------------------
-  function SpeciesTypeMultiplier(species, pft_type, component) result(multiplier)
+  function SpeciesTypeMultiplier(species, pft_type, leafcn, component) result(multiplier)
     !
     ! !DESCRIPTION:
     ! Returns a multiplier based on the species type. This multiplier is
@@ -164,6 +167,7 @@ contains
     real(r8) :: multiplier  ! function result
     integer, intent(in) :: species ! which C/N species we're operating on; should be one of the values in CNSpeciesMod
     integer, intent(in) :: pft_type
+    real(r8), intent(in) :: leafcn
     integer, intent(in) :: component ! which plant component; should be one of the COMPONENT_* parameters defined in this module
     !
     ! !LOCAL VARIABLES:
@@ -189,7 +193,7 @@ contains
     case (CN_SPECIES_N)
        select case (component)
        case (COMPONENT_LEAF)
-          multiplier = 1._r8 / pftcon%leafcn(pft_type)
+          multiplier = 1._r8 / leafcn
        case (COMPONENT_DEADWOOD)
           multiplier = 1._r8 / pftcon%deadwdcn(pft_type)
        case default

@@ -16,6 +16,9 @@ module HumanIndexMod
 ! !USES:
   use shr_kind_mod         , only : r8 => shr_kind_r8
   use decompMod            , only : bounds_type
+  use abortutils           , only : endrun
+  use clm_varctl           , only : iulog
+  use shr_log_mod          , only : errMsg => shr_log_errMsg
 ! !PUBLIC TYPES:
   implicit none
   save
@@ -39,7 +42,13 @@ module HumanIndexMod
 
 !
 ! !PUBLIC MEMBER DATA:
-  logical, public :: calc_human_stress_indices = .true.   ! If should calculate the set of human stress indices
+  character(len= *), parameter, public :: calc_human_stress_indices_all  = 'ALL'
+  character(len= *), parameter, public :: calc_human_stress_indices_fast = 'FAST'
+  character(len= *), parameter, public :: calc_human_stress_indices_none = 'NONE'
+  character(len= 16), public           :: calc_human_stress_indices = calc_human_stress_indices_fast
+  logical, public :: all_human_stress_indices  = .false. ! If should calculate the full set of human stress indices
+  logical, public :: fast_human_stress_indices = .true.  ! If should calculate the fast (limited) set of human 
+                                                         !  stress indices
   type,    public :: humanindex_type   
      real(r8), pointer :: tc_ref2m_patch              (:) ! Patch 2 m height surface air temperature (C)
      real(r8), pointer :: vap_ref2m_patch             (:) ! Patch 2 m height vapor pressure (Pa)
@@ -119,12 +128,14 @@ module HumanIndexMod
 ! Modified 03-21-14--- Changed Specific Humidity to Mixing
 !    Ratio.
 ! Modified 04-08-16--- Added new convergence routine for
-!          Wet_Bulb.  CLM4.5 Inputs at 50C 100% RH cause NaN.
-!          Davies-Jones is not calibrated for Tw above 40C.
-!          Modification makes all moisture calculations
-!          internal to Wet_Bulb.  External input of RH used,
-!          Not external Q due to differences in QSat_2 and
-!          QSatMod at high RH and T>45C.
+!    Wet_Bulb.  CLM4.5 Inputs at 50C 100% RH cause NaN.
+!    Davies-Jones is not calibrated for Tw above 40C.
+!    Modification makes all moisture calculations
+!    internal to Wet_Bulb.  External input of RH used,
+!    Not external Q due to differences in QSat_2 and
+!    QSatMod at high RH and T>45C.
+! Modified JRBuzan 12-29-20--- Qinqin Kong discovered an error in
+!    QSat_2Mod. The derivative of F(Tw;pi) = F(Tw;pi) * dlnF(Tw;pi)/dTw.
 !EOP
 !-----------------------------------------------------------------------
 
@@ -151,15 +162,27 @@ subroutine Init(this, bounds )
     type(bounds_type) :: bounds_tmp
 !EOP
 !-----------------------------------------------------------------------
-    if ( calc_human_stress_indices ) then
-       call this%InitAllocate ( bounds )
-       call this%InitHistory (  bounds )
-    else
+    if (trim(calc_human_stress_indices) == calc_human_stress_indices_all) then
+       all_human_stress_indices  = .true.
+       fast_human_stress_indices = .false.
+    else if (trim(calc_human_stress_indices) == calc_human_stress_indices_fast) then
+       all_human_stress_indices  = .false.
+       fast_human_stress_indices = .true.
+    else if (trim(calc_human_stress_indices) == calc_human_stress_indices_none) then
+       all_human_stress_indices  = .false.
+       fast_human_stress_indices = .false.
+    end if
+
+    ! Allocation always needs to be done...
+    if (trim(calc_human_stress_indices) == calc_human_stress_indices_none) then
        ! Associate statements need humanindex_inst to be allocated
        ! So allocate with size 1 when not being used
        bounds_tmp%begp = 1
        bounds_tmp%endp = 1
+       call this%InitAllocate ( bounds_tmp )
+    else
        call this%InitAllocate ( bounds )
+       call this%InitHistory (  bounds )
     end if
 
 end subroutine Init
@@ -183,50 +206,52 @@ subroutine InitAllocate(this, bounds)
 
     begp = bounds%begp; endp= bounds%endp
 
-    allocate(this%vap_ref2m_patch          (begp:endp))                      ; this%vap_ref2m_patch          (:)   = nan
-    allocate(this%humidex_ref2m_u_patch    (begp:endp))                      ; this%humidex_ref2m_u_patch    (:)   = nan
-    allocate(this%humidex_ref2m_patch      (begp:endp))                      ; this%humidex_ref2m_patch      (:)   = nan
-    allocate(this%humidex_ref2m_r_patch    (begp:endp))                      ; this%humidex_ref2m_r_patch    (:)   = nan
-    allocate(this%nws_hi_ref2m_patch       (begp:endp))                      ; this%nws_hi_ref2m_patch       (:)   = nan
-    allocate(this%nws_hi_ref2m_r_patch     (begp:endp))                      ; this%nws_hi_ref2m_r_patch     (:)   = nan
-    allocate(this%thip_ref2m_patch         (begp:endp))                      ; this%thip_ref2m_patch         (:)   = nan
-    allocate(this%thip_ref2m_r_patch       (begp:endp))                      ; this%thip_ref2m_r_patch       (:)   = nan
-    allocate(this%thic_ref2m_patch         (begp:endp))                      ; this%thic_ref2m_patch         (:)   = nan
-    allocate(this%thic_ref2m_r_patch       (begp:endp))                      ; this%thic_ref2m_r_patch       (:)   = nan
-    allocate(this%nws_hi_ref2m_u_patch     (begp:endp))                      ; this%nws_hi_ref2m_u_patch     (:)   = nan
-    allocate(this%thip_ref2m_u_patch       (begp:endp))                      ; this%thip_ref2m_u_patch       (:)   = nan
-    allocate(this%thic_ref2m_u_patch       (begp:endp))                      ; this%thic_ref2m_u_patch       (:)   = nan
-    allocate(this%tc_ref2m_patch            (begp:endp))                      ; this%tc_ref2m_patch             (:)   = nan
-    allocate(this%appar_temp_ref2m_patch    (begp:endp))                      ; this%appar_temp_ref2m_patch     (:)   = nan
-    allocate(this%appar_temp_ref2m_r_patch  (begp:endp))                      ; this%appar_temp_ref2m_r_patch   (:)   = nan
-    allocate(this%swbgt_ref2m_patch         (begp:endp))                      ; this%swbgt_ref2m_patch          (:)   = nan
-    allocate(this%swbgt_ref2m_r_patch       (begp:endp))                      ; this%swbgt_ref2m_r_patch        (:)   = nan
-    allocate(this%wbt_ref2m_patch           (begp:endp))                      ; this%wbt_ref2m_patch            (:)   = nan
-    allocate(this%wbt_ref2m_r_patch         (begp:endp))                      ; this%wbt_ref2m_r_patch          (:)   = nan
-    allocate(this%wb_ref2m_patch            (begp:endp))                      ; this%wb_ref2m_patch             (:)   = nan
-    allocate(this%wb_ref2m_r_patch          (begp:endp))                      ; this%wb_ref2m_r_patch           (:)   = nan
-    allocate(this%teq_ref2m_patch           (begp:endp))                      ; this%teq_ref2m_patch            (:)   = nan
-    allocate(this%teq_ref2m_r_patch         (begp:endp))                      ; this%teq_ref2m_r_patch          (:)   = nan
-    allocate(this%ept_ref2m_patch           (begp:endp))                      ; this%ept_ref2m_patch            (:)   = nan
-    allocate(this%ept_ref2m_r_patch         (begp:endp))                      ; this%ept_ref2m_r_patch          (:)   = nan
-    allocate(this%discomf_index_ref2m_patch (begp:endp))                      ; this%discomf_index_ref2m_patch  (:)   = nan
-    allocate(this%discomf_index_ref2m_r_patch(begp:endp))                     ; this%discomf_index_ref2m_r_patch(:)   = nan
-    allocate(this%discomf_index_ref2mS_patch(begp:endp))                      ; this%discomf_index_ref2mS_patch (:)   = nan
-    allocate(this%discomf_index_ref2mS_r_patch(begp:endp))                    ; this%discomf_index_ref2mS_r_patch(:)  = nan
-    allocate(this%discomf_index_ref2mS_u_patch(begp:endp))                    ; this%discomf_index_ref2mS_u_patch(:)  = nan
-    allocate(this%swmp65_ref2m_patch        (begp:endp))                      ; this%swmp65_ref2m_patch         (:)   = nan
-    allocate(this%swmp65_ref2m_r_patch      (begp:endp))                      ; this%swmp65_ref2m_r_patch       (:)   = nan
-    allocate(this%swmp80_ref2m_patch        (begp:endp))                      ; this%swmp80_ref2m_patch         (:)   = nan
-    allocate(this%swmp80_ref2m_r_patch      (begp:endp))                      ; this%swmp80_ref2m_r_patch       (:)   = nan
-    allocate(this%swmp80_ref2m_u_patch      (begp:endp))                      ; this%swmp80_ref2m_u_patch       (:)   = nan
-    allocate(this%appar_temp_ref2m_u_patch  (begp:endp))                      ; this%appar_temp_ref2m_u_patch   (:)   = nan
-    allocate(this%swbgt_ref2m_u_patch       (begp:endp))                      ; this%swbgt_ref2m_u_patch        (:)   = nan
-    allocate(this%wbt_ref2m_u_patch         (begp:endp))                      ; this%wbt_ref2m_u_patch          (:)   = nan
-    allocate(this%wb_ref2m_u_patch          (begp:endp))                      ; this%wb_ref2m_u_patch           (:)   = nan
-    allocate(this%teq_ref2m_u_patch         (begp:endp))                      ; this%teq_ref2m_u_patch          (:)   = nan
-    allocate(this%ept_ref2m_u_patch         (begp:endp))                      ; this%ept_ref2m_u_patch          (:)   = nan
-    allocate(this%discomf_index_ref2m_u_patch(begp:endp))                     ; this%discomf_index_ref2m_u_patch(:)   = nan
-    allocate(this%swmp65_ref2m_u_patch      (begp:endp))                      ; this%swmp65_ref2m_u_patch       (:)   = nan
+    allocate(this%vap_ref2m_patch              (begp:endp))                    ; this%vap_ref2m_patch             (:)  = nan
+    allocate(this%tc_ref2m_patch               (begp:endp))                    ; this%tc_ref2m_patch              (:)  = nan
+    allocate(this%humidex_ref2m_patch          (begp:endp))                    ; this%humidex_ref2m_patch         (:)  = nan
+    allocate(this%humidex_ref2m_u_patch        (begp:endp))                    ; this%humidex_ref2m_u_patch       (:)  = nan
+    allocate(this%humidex_ref2m_r_patch        (begp:endp))                    ; this%humidex_ref2m_r_patch       (:)  = nan
+    allocate(this%nws_hi_ref2m_patch           (begp:endp))                    ; this%nws_hi_ref2m_patch          (:)  = nan
+    allocate(this%nws_hi_ref2m_r_patch         (begp:endp))                    ; this%nws_hi_ref2m_r_patch        (:)  = nan
+    allocate(this%nws_hi_ref2m_u_patch         (begp:endp))                    ; this%nws_hi_ref2m_u_patch        (:)  = nan
+    allocate(this%appar_temp_ref2m_patch       (begp:endp))                    ; this%appar_temp_ref2m_patch      (:)  = nan
+    allocate(this%appar_temp_ref2m_r_patch     (begp:endp))                    ; this%appar_temp_ref2m_r_patch    (:)  = nan
+    allocate(this%appar_temp_ref2m_u_patch     (begp:endp))                    ; this%appar_temp_ref2m_u_patch    (:)  = nan
+    allocate(this%swbgt_ref2m_patch            (begp:endp))                    ; this%swbgt_ref2m_patch           (:)  = nan
+    allocate(this%swbgt_ref2m_r_patch          (begp:endp))                    ; this%swbgt_ref2m_r_patch         (:)  = nan
+    allocate(this%swbgt_ref2m_u_patch          (begp:endp))                    ; this%swbgt_ref2m_u_patch         (:)  = nan
+    allocate(this%wbt_ref2m_patch              (begp:endp))                    ; this%wbt_ref2m_patch             (:)  = nan
+    allocate(this%wbt_ref2m_r_patch            (begp:endp))                    ; this%wbt_ref2m_r_patch           (:)  = nan
+    allocate(this%wbt_ref2m_u_patch            (begp:endp))                    ; this%wbt_ref2m_u_patch           (:)  = nan
+    allocate(this%discomf_index_ref2mS_patch   (begp:endp))                    ; this%discomf_index_ref2mS_patch  (:)  = nan
+    allocate(this%discomf_index_ref2mS_r_patch (begp:endp))                    ; this%discomf_index_ref2mS_r_patch(:)  = nan
+    allocate(this%discomf_index_ref2mS_u_patch (begp:endp))                    ; this%discomf_index_ref2mS_u_patch(:)  = nan
+
+    allocate(this%wb_ref2m_patch               (begp:endp))                    ; this%wb_ref2m_patch              (:)  = nan
+    allocate(this%wb_ref2m_r_patch             (begp:endp))                    ; this%wb_ref2m_r_patch            (:)  = nan
+    allocate(this%wb_ref2m_u_patch             (begp:endp))                    ; this%wb_ref2m_u_patch            (:)  = nan
+    allocate(this%teq_ref2m_patch              (begp:endp))                    ; this%teq_ref2m_patch             (:)  = nan
+    allocate(this%teq_ref2m_r_patch            (begp:endp))                    ; this%teq_ref2m_r_patch           (:)  = nan
+    allocate(this%teq_ref2m_u_patch            (begp:endp))                    ; this%teq_ref2m_u_patch           (:)  = nan
+    allocate(this%ept_ref2m_patch              (begp:endp))                    ; this%ept_ref2m_patch             (:)  = nan
+    allocate(this%ept_ref2m_r_patch            (begp:endp))                    ; this%ept_ref2m_r_patch           (:)  = nan
+    allocate(this%ept_ref2m_u_patch            (begp:endp))                    ; this%ept_ref2m_u_patch           (:)  = nan
+    allocate(this%discomf_index_ref2m_patch    (begp:endp))                    ; this%discomf_index_ref2m_patch   (:)  = nan
+    allocate(this%discomf_index_ref2m_r_patch  (begp:endp))                    ; this%discomf_index_ref2m_r_patch (:)  = nan
+    allocate(this%discomf_index_ref2m_u_patch  (begp:endp))                    ; this%discomf_index_ref2m_u_patch (:)  = nan
+    allocate(this%thip_ref2m_patch             (begp:endp))                    ; this%thip_ref2m_patch            (:)  = nan
+    allocate(this%thip_ref2m_r_patch           (begp:endp))                    ; this%thip_ref2m_r_patch          (:)  = nan
+    allocate(this%thip_ref2m_u_patch           (begp:endp))                    ; this%thip_ref2m_u_patch          (:)  = nan
+    allocate(this%thic_ref2m_patch             (begp:endp))                    ; this%thic_ref2m_patch            (:)  = nan
+    allocate(this%thic_ref2m_r_patch           (begp:endp))                    ; this%thic_ref2m_r_patch          (:)  = nan
+    allocate(this%thic_ref2m_u_patch           (begp:endp))                    ; this%thic_ref2m_u_patch          (:)  = nan
+    allocate(this%swmp65_ref2m_patch           (begp:endp))                    ; this%swmp65_ref2m_patch          (:)  = nan
+    allocate(this%swmp65_ref2m_r_patch         (begp:endp))                    ; this%swmp65_ref2m_r_patch        (:)  = nan
+    allocate(this%swmp65_ref2m_u_patch         (begp:endp))                    ; this%swmp65_ref2m_u_patch        (:)  = nan
+    allocate(this%swmp80_ref2m_patch           (begp:endp))                    ; this%swmp80_ref2m_patch          (:)  = nan
+    allocate(this%swmp80_ref2m_r_patch         (begp:endp))                    ; this%swmp80_ref2m_r_patch        (:)  = nan
+    allocate(this%swmp80_ref2m_u_patch         (begp:endp))                    ; this%swmp80_ref2m_u_patch        (:)  = nan
+
 end subroutine InitAllocate
 
 
@@ -249,21 +274,6 @@ subroutine InitHistory(this, bounds)
 !------------------------------------------------------------------------
 
     begp = bounds%begp; endp= bounds%endp
-
-    this%appar_temp_ref2m_patch(begp:endp) = spval
-    call hist_addfld1d (fname='APPAR_TEMP', units='C',  &
-            avgflag='A', long_name='2 m apparent temperature', &
-            ptr_patch=this%appar_temp_ref2m_patch, default='inactive')
-
-    this%appar_temp_ref2m_u_patch(begp:endp) = spval
-    call hist_addfld1d (fname='APPAR_TEMP_U', units='C',  &
-            avgflag='A', long_name='Urban 2 m apparent temperature', &
-            ptr_patch=this%appar_temp_ref2m_u_patch, set_nourb=spval, default='inactive')
-
-    this%appar_temp_ref2m_r_patch(begp:endp) = spval
-    call hist_addfld1d (fname='APPAR_TEMP_R', units='C',  &
-            avgflag='A', long_name='Rural 2 m apparent temperature', &
-            ptr_patch=this%appar_temp_ref2m_r_patch, set_spec=spval, default='inactive')
 
     this%swbgt_ref2m_patch(begp:endp) = spval
     call hist_addfld1d (fname='SWBGT', units='C',  &
@@ -310,81 +320,6 @@ subroutine InitHistory(this, bounds)
             avgflag='A', long_name='Rural 2 m Stull Wet Bulb', &
             ptr_patch=this%wbt_ref2m_r_patch, set_spec=spval)
 
-    this%wb_ref2m_patch(begp:endp) = spval
-    call hist_addfld1d (fname='WBA', units='C',  &
-            avgflag='A', long_name='2 m Wet Bulb', &
-            ptr_patch=this%wb_ref2m_patch, default='inactive')
-
-    this%wb_ref2m_u_patch(begp:endp) = spval
-    call hist_addfld1d (fname='WBA_U', units='C',  &
-            avgflag='A', long_name='Urban 2 m Wet Bulb', &
-            ptr_patch=this%wb_ref2m_u_patch, set_nourb=spval, default='inactive')
-
-    this%wb_ref2m_r_patch(begp:endp) = spval
-    call hist_addfld1d (fname='WBA_R', units='C',  &
-            avgflag='A', long_name='Rural 2 m Wet Bulb', &
-            ptr_patch=this%wb_ref2m_r_patch, set_spec=spval, default='inactive')
-
-    this%teq_ref2m_patch(begp:endp) = spval
-    call hist_addfld1d (fname='TEQ', units='K',  &
-            avgflag='A', long_name='2 m Equiv Temp', &
-            ptr_patch=this%teq_ref2m_patch, default='inactive')
-
-    this%teq_ref2m_u_patch(begp:endp) = spval
-    call hist_addfld1d (fname='TEQ_U', units='K',  &
-            avgflag='A', long_name='Urban 2 m Equiv Temp', &
-            ptr_patch=this%teq_ref2m_u_patch, set_nourb=spval, default='inactive')
-
-    this%teq_ref2m_r_patch(begp:endp) = spval
-    call hist_addfld1d (fname='TEQ_R', units='K',  &
-            avgflag='A', long_name='Rural 2 m Equiv Temp', &
-            ptr_patch=this%teq_ref2m_r_patch, set_spec=spval, default='inactive')
-
-    this%ept_ref2m_patch(begp:endp) = spval
-    call hist_addfld1d (fname='EPT', units='K',  &
-            avgflag='A', long_name='2 m Equiv Pot Temp', &
-            ptr_patch=this%ept_ref2m_patch, default='inactive')
-
-    this%ept_ref2m_u_patch(begp:endp) = spval
-    call hist_addfld1d (fname='EPT_U', units='K',  &
-            avgflag='A', long_name='Urban 2 m Equiv Pot Temp', &
-            ptr_patch=this%ept_ref2m_u_patch, set_nourb=spval, default='inactive')
-
-    this%ept_ref2m_r_patch(begp:endp) = spval
-    call hist_addfld1d (fname='EPT_R', units='K',  &
-            avgflag='A', long_name='Rural 2 m Equiv Pot Temp', &
-            ptr_patch=this%ept_ref2m_r_patch, set_spec=spval, default='inactive')
-
-    this%discomf_index_ref2m_patch(begp:endp) = spval
-    call hist_addfld1d (fname='DISCOI', units='C',  &
-            avgflag='A', long_name='2 m Discomfort Index', &
-            ptr_patch=this%discomf_index_ref2m_patch, default='inactive')
-
-    this%discomf_index_ref2m_u_patch(begp:endp) = spval
-    call hist_addfld1d (fname='DISCOI_U', units='C',  &
-            avgflag='A', long_name='Urban 2 m Discomfort Index', &
-            ptr_patch=this%discomf_index_ref2m_u_patch, set_nourb=spval, default='inactive')
-
-    this%discomf_index_ref2m_r_patch(begp:endp) = spval
-    call hist_addfld1d (fname='DISCOI_R', units='C',  &
-            avgflag='A', long_name='Rural 2 m Discomfort Index', &
-            ptr_patch=this%discomf_index_ref2m_r_patch, set_spec=spval, default='inactive')
-
-    this%discomf_index_ref2mS_patch(begp:endp) = spval
-    call hist_addfld1d (fname='DISCOIS', units='C',  &
-            avgflag='A', long_name='2 m Stull Discomfort Index', &
-            ptr_patch=this%discomf_index_ref2mS_patch, default='inactive')
-
-    this%discomf_index_ref2mS_u_patch(begp:endp) = spval
-    call hist_addfld1d (fname='DISCOIS_U', units='C',  &
-            avgflag='A', long_name='Urban 2 m Stull Discomfort Index', &
-            ptr_patch=this%discomf_index_ref2mS_u_patch, set_nourb=spval, default='inactive')
-
-    this%discomf_index_ref2mS_r_patch(begp:endp) = spval
-    call hist_addfld1d (fname='DISCOIS_R', units='C',  &
-            avgflag='A', long_name='Rural 2 m Stull Discomfort Index', &
-            ptr_patch=this%discomf_index_ref2mS_r_patch, set_spec=spval, default='inactive')
-
     this%nws_hi_ref2m_patch(begp:endp) = spval
     call hist_addfld1d (fname='HIA', units='C',  &
             avgflag='A', long_name='2 m NWS Heat Index', &
@@ -400,65 +335,159 @@ subroutine InitHistory(this, bounds)
             avgflag='A', long_name='Rural 2 m NWS Heat Index', &
             ptr_patch=this%nws_hi_ref2m_r_patch, set_spec=spval)
 
-    this%thip_ref2m_patch(begp:endp) = spval
-    call hist_addfld1d (fname='THIP', units='C',  &
-            avgflag='A', long_name='2 m Temp Hum Index Physiology', &
-            ptr_patch=this%thip_ref2m_patch, default='inactive')
+    if ( all_human_stress_indices )then
 
-    this%thip_ref2m_u_patch(begp:endp) = spval
-    call hist_addfld1d (fname='THIP_U', units='C',  &
-            avgflag='A', long_name='Urban 2 m Temp Hum Index Physiology', &
-            ptr_patch=this%thip_ref2m_u_patch, set_nourb=spval, default='inactive')
+       this%appar_temp_ref2m_patch(begp:endp) = spval
+       call hist_addfld1d (fname='APPAR_TEMP', units='C',  &
+               avgflag='A', long_name='2 m apparent temperature', &
+               ptr_patch=this%appar_temp_ref2m_patch)
 
-    this%thip_ref2m_r_patch(begp:endp) = spval
-    call hist_addfld1d (fname='THIP_R', units='C',  &
-            avgflag='A', long_name='Rural 2 m Temp Hum Index Physiology', &
-            ptr_patch=this%thip_ref2m_r_patch, set_spec=spval, default='inactive')
+       this%appar_temp_ref2m_u_patch(begp:endp) = spval
+       call hist_addfld1d (fname='APPAR_TEMP_U', units='C',  &
+               avgflag='A', long_name='Urban 2 m apparent temperature', &
+               ptr_patch=this%appar_temp_ref2m_u_patch, set_nourb=spval)
 
-    this%thic_ref2m_patch(begp:endp) = spval
-    call hist_addfld1d (fname='THIC', units='C',  &
-            avgflag='A', long_name='2 m Temp Hum Index Comfort', &
-            ptr_patch=this%thic_ref2m_patch, default='inactive')
+       this%appar_temp_ref2m_r_patch(begp:endp) = spval
+       call hist_addfld1d (fname='APPAR_TEMP_R', units='C',  &
+               avgflag='A', long_name='Rural 2 m apparent temperature', &
+               ptr_patch=this%appar_temp_ref2m_r_patch, set_spec=spval)
 
-    this%thic_ref2m_u_patch(begp:endp) = spval
-    call hist_addfld1d (fname='THIC_U', units='C',  &
-            avgflag='A', long_name='Urban 2 m Temp Hum Index Comfort', &
-            ptr_patch=this%thic_ref2m_u_patch, set_nourb=spval, default='inactive')
+       this%wb_ref2m_patch(begp:endp) = spval
+       call hist_addfld1d (fname='WBA', units='C',  &
+               avgflag='A', long_name='2 m Wet Bulb', &
+               ptr_patch=this%wb_ref2m_patch)
 
-    this%thic_ref2m_r_patch(begp:endp) = spval
-    call hist_addfld1d (fname='THIC_R', units='C',  &
-            avgflag='A', long_name='Rural 2 m Temp Hum Index Comfort', &
-            ptr_patch=this%thic_ref2m_r_patch, set_spec=spval, default='inactive')
+       this%wb_ref2m_u_patch(begp:endp) = spval
+       call hist_addfld1d (fname='WBA_U', units='C',  &
+               avgflag='A', long_name='Urban 2 m Wet Bulb', &
+               ptr_patch=this%wb_ref2m_u_patch, set_nourb=spval)
 
-    this%swmp65_ref2m_patch(begp:endp) = spval
-    call hist_addfld1d (fname='SWMP65', units='C',  &
-            avgflag='A', long_name='2 m Swamp Cooler Temp 65% Eff', &
-            ptr_patch=this%swmp65_ref2m_patch, default='inactive')
+       this%wb_ref2m_r_patch(begp:endp) = spval
+       call hist_addfld1d (fname='WBA_R', units='C',  &
+               avgflag='A', long_name='Rural 2 m Wet Bulb', &
+               ptr_patch=this%wb_ref2m_r_patch, set_spec=spval)
 
-    this%swmp65_ref2m_u_patch(begp:endp) = spval
-    call hist_addfld1d (fname='SWMP65_U', units='C',  &
-            avgflag='A', long_name='Urban 2 m Swamp Cooler Temp 65% Eff', &
-            ptr_patch=this%swmp65_ref2m_u_patch, set_nourb=spval, default='inactive')
+       this%teq_ref2m_patch(begp:endp) = spval
+       call hist_addfld1d (fname='TEQ', units='K',  &
+               avgflag='A', long_name='2 m Equiv Temp', &
+               ptr_patch=this%teq_ref2m_patch)
 
-    this%swmp65_ref2m_r_patch(begp:endp) = spval
-    call hist_addfld1d (fname='SWMP65_R', units='C',  &
-            avgflag='A', long_name='Rural 2 m Swamp Cooler Temp 65% Eff', &
-            ptr_patch=this%swmp65_ref2m_r_patch, set_spec=spval, default='inactive')
+       this%teq_ref2m_u_patch(begp:endp) = spval
+       call hist_addfld1d (fname='TEQ_U', units='K',  &
+               avgflag='A', long_name='Urban 2 m Equiv Temp', &
+               ptr_patch=this%teq_ref2m_u_patch, set_nourb=spval)
 
-    this%swmp80_ref2m_patch(begp:endp) = spval
-    call hist_addfld1d (fname='SWMP80', units='C',  &
-            avgflag='A', long_name='2 m Swamp Cooler Temp 80% Eff', &
-            ptr_patch=this%swmp80_ref2m_patch, default='inactive')
+       this%teq_ref2m_r_patch(begp:endp) = spval
+       call hist_addfld1d (fname='TEQ_R', units='K',  &
+               avgflag='A', long_name='Rural 2 m Equiv Temp', &
+               ptr_patch=this%teq_ref2m_r_patch, set_spec=spval)
 
-    this%swmp80_ref2m_u_patch(begp:endp) = spval
-    call hist_addfld1d (fname='SWMP80_U', units='C',  &
-            avgflag='A', long_name='Urban 2 m Swamp Cooler Temp 80% Eff', &
-            ptr_patch=this%swmp80_ref2m_u_patch, set_nourb=spval, default='inactive')
+       this%ept_ref2m_patch(begp:endp) = spval
+       call hist_addfld1d (fname='EPT', units='K',  &
+               avgflag='A', long_name='2 m Equiv Pot Temp', &
+               ptr_patch=this%ept_ref2m_patch)
 
-    this%swmp80_ref2m_r_patch(begp:endp) = spval
-    call hist_addfld1d (fname='SWMP80_R', units='C',  &
-               avgflag='A', long_name='Rural 2 m Swamp Cooler Temp 80% Eff', &
-               ptr_patch=this%swmp80_ref2m_r_patch, set_spec=spval, default='inactive')
+       this%ept_ref2m_u_patch(begp:endp) = spval
+       call hist_addfld1d (fname='EPT_U', units='K',  &
+               avgflag='A', long_name='Urban 2 m Equiv Pot Temp', &
+               ptr_patch=this%ept_ref2m_u_patch, set_nourb=spval)
+
+       this%ept_ref2m_r_patch(begp:endp) = spval
+       call hist_addfld1d (fname='EPT_R', units='K',  &
+               avgflag='A', long_name='Rural 2 m Equiv Pot Temp', &
+               ptr_patch=this%ept_ref2m_r_patch, set_spec=spval)
+
+       this%discomf_index_ref2m_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DISCOI', units='C',  &
+               avgflag='A', long_name='2 m Discomfort Index', &
+               ptr_patch=this%discomf_index_ref2m_patch)
+
+       this%discomf_index_ref2m_u_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DISCOI_U', units='C',  &
+               avgflag='A', long_name='Urban 2 m Discomfort Index', &
+               ptr_patch=this%discomf_index_ref2m_u_patch, set_nourb=spval)
+
+       this%discomf_index_ref2m_r_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DISCOI_R', units='C',  &
+               avgflag='A', long_name='Rural 2 m Discomfort Index', &
+               ptr_patch=this%discomf_index_ref2m_r_patch, set_spec=spval)
+
+       this%thip_ref2m_patch(begp:endp) = spval
+       call hist_addfld1d (fname='THIP', units='C',  &
+               avgflag='A', long_name='2 m Temp Hum Index Physiology', &
+               ptr_patch=this%thip_ref2m_patch)
+
+       this%thip_ref2m_u_patch(begp:endp) = spval
+       call hist_addfld1d (fname='THIP_U', units='C',  &
+               avgflag='A', long_name='Urban 2 m Temp Hum Index Physiology', &
+               ptr_patch=this%thip_ref2m_u_patch, set_nourb=spval)
+
+       this%thip_ref2m_r_patch(begp:endp) = spval
+       call hist_addfld1d (fname='THIP_R', units='C',  &
+               avgflag='A', long_name='Rural 2 m Temp Hum Index Physiology', &
+               ptr_patch=this%thip_ref2m_r_patch, set_spec=spval)
+
+       this%thic_ref2m_patch(begp:endp) = spval
+       call hist_addfld1d (fname='THIC', units='C',  &
+               avgflag='A', long_name='2 m Temp Hum Index Comfort', &
+               ptr_patch=this%thic_ref2m_patch)
+
+       this%thic_ref2m_u_patch(begp:endp) = spval
+       call hist_addfld1d (fname='THIC_U', units='C',  &
+               avgflag='A', long_name='Urban 2 m Temp Hum Index Comfort', &
+               ptr_patch=this%thic_ref2m_u_patch, set_nourb=spval)
+
+       this%thic_ref2m_r_patch(begp:endp) = spval
+       call hist_addfld1d (fname='THIC_R', units='C',  &
+               avgflag='A', long_name='Rural 2 m Temp Hum Index Comfort', &
+               ptr_patch=this%thic_ref2m_r_patch, set_spec=spval)
+
+       this%swmp65_ref2m_patch(begp:endp) = spval
+       call hist_addfld1d (fname='SWMP65', units='C',  &
+               avgflag='A', long_name='2 m Swamp Cooler Temp 65% Eff', &
+               ptr_patch=this%swmp65_ref2m_patch)
+
+       this%swmp65_ref2m_u_patch(begp:endp) = spval
+       call hist_addfld1d (fname='SWMP65_U', units='C',  &
+               avgflag='A', long_name='Urban 2 m Swamp Cooler Temp 65% Eff', &
+               ptr_patch=this%swmp65_ref2m_u_patch, set_nourb=spval)
+
+       this%swmp65_ref2m_r_patch(begp:endp) = spval
+       call hist_addfld1d (fname='SWMP65_R', units='C',  &
+               avgflag='A', long_name='Rural 2 m Swamp Cooler Temp 65% Eff', &
+               ptr_patch=this%swmp65_ref2m_r_patch, set_spec=spval)
+
+       this%swmp80_ref2m_patch(begp:endp) = spval
+       call hist_addfld1d (fname='SWMP80', units='C',  &
+               avgflag='A', long_name='2 m Swamp Cooler Temp 80% Eff', &
+               ptr_patch=this%swmp80_ref2m_patch)
+
+       this%swmp80_ref2m_u_patch(begp:endp) = spval
+       call hist_addfld1d (fname='SWMP80_U', units='C',  &
+               avgflag='A', long_name='Urban 2 m Swamp Cooler Temp 80% Eff', &
+               ptr_patch=this%swmp80_ref2m_u_patch, set_nourb=spval)
+
+       this%swmp80_ref2m_r_patch(begp:endp) = spval
+       call hist_addfld1d (fname='SWMP80_R', units='C',  &
+                  avgflag='A', long_name='Rural 2 m Swamp Cooler Temp 80% Eff', &
+                  ptr_patch=this%swmp80_ref2m_r_patch, set_spec=spval)
+
+       this%discomf_index_ref2mS_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DISCOIS', units='C',  &
+               avgflag='A', long_name='2 m Stull Discomfort Index', &
+               ptr_patch=this%discomf_index_ref2mS_patch)
+
+       this%discomf_index_ref2mS_u_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DISCOIS_U', units='C',  &
+               avgflag='A', long_name='Urban 2 m Stull Discomfort Index', &
+               ptr_patch=this%discomf_index_ref2mS_u_patch, set_nourb=spval)
+
+       this%discomf_index_ref2mS_r_patch(begp:endp) = spval
+       call hist_addfld1d (fname='DISCOIS_R', units='C',  &
+               avgflag='A', long_name='Rural 2 m Stull Discomfort Index', &
+               ptr_patch=this%discomf_index_ref2mS_r_patch, set_spec=spval)
+
+    end if
 
 end subroutine InitHistory
 
@@ -474,13 +503,10 @@ end subroutine InitHistory
 !       
 ! !USES:
     use shr_mpi_mod   , only : shr_mpi_bcast
-    use abortutils    , only : endrun
     use spmdMod       , only : masterproc, mpicom
     use fileutils     , only : getavu, relavu, opnfil
     use shr_nl_mod    , only : shr_nl_find_group_name
     use shr_mpi_mod   , only : shr_mpi_bcast
-    use clm_varctl    , only : iulog
-    use shr_log_mod   , only : errMsg => shr_log_errMsg
 !
 ! !ARGUMENTS:
     implicit none
@@ -783,12 +809,12 @@ end subroutine InitHistory
 ! Modified JRBuzan 03-21-14:  Minor Revision.  Changed specific humidity to mixing
 !       ratio.
 ! Modified JRBuzan 04-08-16:  Added new convergence routine for
-!                             Wet_Bulb.  CLM4.5 Inputs at 50C 100% RH cause NaN.
-!                             Davies-Jones is not calibrated for Tw above 40C.
-!                             Modification makes all moisture calculations
-!                             internal to Wet_Bulb.  External input of RH used,
-!                             Not external Q due to differences in QSat_2 and
-!                             QSatMod at high RH and T>45C.
+!       Wet_Bulb.  CLM4.5 Inputs at 50C 100% RH cause NaN. Davies-Jones is not 
+!       calibrated for Tw above 40C. Modification makes all moisture calculations
+!       internal to Wet_Bulb.  External input of RH used, not external Q due to 
+!       differences in QSat_2 and QSatMod at high RH and T>45C.
+! Modified JRBuzan 12-29-20--- Qinqin Kong discovered an error in
+!       QSat_2Mod. The derivative of F(Tw;pi) = F(Tw;pi) * dlnF(Tw;pi)/dTw.
 !
 ! !USES:
     use shr_kind_mod , only: r8 => shr_kind_r8
@@ -931,7 +957,7 @@ end subroutine InitHistory
     do while ( converged .eq. 0 .and. iter < max_iter)
 
        iter = iter + 1
-       if ( wb_temp > 100._r8 ) exit
+       if ( wb_temp > 50._r8 ) exit
        call QSat_2(wb_temp+C, pin, es_mb_wb_temp, de_mbdwb_temp, dlnes_mbdwb_temp, &
            rs_wb_temp, rsdwb_temp, foftk_wb_temp, fdwb_temp)
        wb_temp_new = wb_temp - ((foftk_wb_temp - X)/fdwb_temp)
@@ -988,6 +1014,14 @@ end subroutine InitHistory
 ! !LOCAL VARIABLES:
 !EOP
 !
+    if ( rh < 0.0d00 )then
+       write(iulog,*) 'rh = ', rh
+       call endrun(msg="ERROR RH is negative "//errmsg(sourcefile, __LINE__))
+    else if ( rh > 100.d00 )then
+       write(iulog,*) 'rh = ', rh
+       call endrun(msg="ERROR RH is greater than a hundred "//errmsg(sourcefile, __LINE__))
+    end if
+
     wbt = Tc_6 * atan(0.151977_r8*sqrt(rh + 8.313659_r8)) + &
           atan(Tc_6+rh) - atan(rh-1.676331_r8) + &
           0.00391838_r8*rh**(3._r8/2._r8)*atan(0.023101_r8*rh) - &
@@ -1342,7 +1376,9 @@ end subroutine InitHistory
     ! Calculations for used to calculate f(T,ndimpress)
     foftk = ((Cf/T_k)**lambd_a)*(1._r8 - es_mb/p0ndplam)**(vkp*lambd_a)* &
            exp(-lambd_a*goftk)
-    fdT = -lambd_a*(1._r8/T_k + vkp*de_mbdT/pminuse + gdT)
+    ! 12-29-20 Correct derivative error found by Qinqin Kong. Original was dlnf/dTw.
+    ! Now f(Tw) * dlnf/dTw. 
+    fdT = -lambd_a*(1._r8/T_k + vkp*de_mbdT/pminuse + gdT) * foftk
     d2fdT2 = lambd_a*(1._r8/(T_k*T_k) - vkp*de_mbdT*de_mbdT/(pminuse*pminuse) - &
              vkp*d2e_mbdT2/pminuse - d2gdT2)
 

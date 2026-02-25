@@ -58,7 +58,7 @@ contains
     ! Time interpolate cndv pft weights from annual to time step
     !
     ! !USES:
-    use clm_time_manager, only : get_curr_date, get_step_size, get_nstep, get_curr_yearfrac
+    use clm_time_manager, only : get_curr_date, get_step_size_real, get_nstep, get_curr_yearfrac
     use landunit_varcon , only : istsoil ! CNDV incompatible with dynLU
     !
     ! !ARGUMENTS:
@@ -81,11 +81,11 @@ contains
 
     ! Interpolate pft weight to current time step
     ! Map interpolated pctpft to subgrid weights
-    ! assumes maxpatch_pft = numpft + 1, each landunit has 1 column, 
+    ! assumes maxsoil_patches includes bare ground, each landunit has 1 column, 
     ! SCAM not defined and create_croplandunit = .false.
 
     nstep         = get_nstep()
-    dtime         = get_step_size()
+    dtime         = get_step_size_real()
 
     wt1 = 1.0_r8 - get_curr_yearfrac(offset = -int(dtime))
 
@@ -99,7 +99,7 @@ contains
           patch%wtcol(p)   = dgvs_inst%fpcgrid_patch(p) + &
                     wt1 * (dgvs_inst%fpcgridold_patch(p) - dgvs_inst%fpcgrid_patch(p))
 
-          if (mon==1 .and. day==1 .and. sec==dtime .and. nstep>0) then
+          if (mon==1 .and. day==1 .and. sec==dtime) then
              dgvs_inst%fpcgridold_patch(p) = dgvs_inst%fpcgrid_patch(p)
           end if
        end if

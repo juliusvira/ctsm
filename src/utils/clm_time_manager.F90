@@ -1,11 +1,16 @@
 module clm_time_manager
 
+#include "shr_assert.h"
    use shr_kind_mod, only: r8 => shr_kind_r8
    use shr_sys_mod , only: shr_sys_abort
    use spmdMod     , only: masterproc
    use clm_varctl  , only: iulog
    use clm_varcon  , only: isecspday
-   use ESMF
+   use ESMF        , only: ESMF_Clock, ESMF_Calendar, ESMF_MAXSTR, ESMF_Time, ESMF_TimeInterval
+   use ESMF        , only: ESMF_TimeIntervalSet, ESMF_TimeSet, ESMF_TimeGet, ESMF_ClockGet
+   use ESMF        , only: operator(==), operator(+), operator(<=), operator(>=)
+   use ESMF        , only: operator(>), operator(<), operator(-)
+   use ESMF        , only: ESMF_KIND_I8, ESMF_TimeIntervalGet
 
    implicit none
    private
@@ -13,19 +18,18 @@ module clm_time_manager
    ! Public methods
 
    public ::&
-        get_timemgr_defaults,     &! get startup default values
         set_timemgr_init,         &! setup startup values
-        timemgr_init,             &! time manager initialization
+        timemgr_init,             &! time manager initialization, called always
         timemgr_restart_io,       &! read/write time manager restart info and restart time manager
-        timemgr_restart,          &! restart the time manager using info from timemgr_restart
+        timemgr_restart,          &! check that time manager is setup coorectly upcon restart
         timemgr_datediff,         &! calculate difference between two time instants
         advance_timestep,         &! increment timestep number
-        get_clock,                &! get the clock from the time-manager
         get_curr_ESMF_Time,       &! get current time in terms of the ESMF_Time
         get_step_size,            &! return step size in seconds
         get_step_size_real,       &! return step size in seconds, real-valued
         get_rad_step_size,        &! return radiation step size in seconds
         get_nstep,                &! return timestep number
+        get_nstep_since_startup_or_lastDA_restart_or_pause, &! return number of timesteps since restart was modified
         get_curr_date,            &! return date components at end of current timestep
         get_prev_date,            &! return date components at beginning of current timestep
         get_start_date,           &! return components of the start date
@@ -35,13 +39,18 @@ module clm_time_manager
         get_curr_time,            &! return components of elapsed time since reference date at end of current timestep
         get_prev_time,            &! return components of elapsed time since reference date at beg of current timestep
         get_curr_calday,          &! return calendar day at end of current timestep
+        get_prev_calday,          &! return calendar day at beginning of current timestep
         get_calday,               &! return calendar day from input date
         get_calendar,             &! return calendar
-        get_days_per_year,        &! return the days per year for current year
+        get_doy_tomorrow,         &! return next day of year
+        get_average_days_per_year,&! return the average number of days per year for the given calendar
+        get_curr_days_per_year,   &! return the days per year for year as of the end of the current time step
+        get_prev_days_per_year,   &! return the days per year for year as of the beginning of the current time step
         get_curr_yearfrac,        &! return the fractional position in the current year, as of the end of the current timestep
         get_prev_yearfrac,        &! return the fractional position in the current year, as of the beginning of the current timestep
         get_rest_date,            &! return the date from the restart file
-        set_nextsw_cday,          &! set the next radiation calendar day
+        get_local_timestep_time,  &! return the local time for the input longitude to the nearest time-step
+        get_local_time,           &! return the local time for the input longitude
         is_first_step,            &! return true on first step of initial run
         is_first_restart_step,    &! return true on first step of restart or branch run
         is_first_step_of_this_run_segment, &! return true on first step of any run segment (initial, restart or branch run)
@@ -50,10 +59,13 @@ module clm_time_manager
         is_end_curr_month,        &! return true on last timestep in current month
         is_beg_curr_year,         &! return true on first timestep in current year
         is_end_curr_year,         &! return true on last timestep in current year
-        is_last_step,             &! return true on last timestep
         is_perpetual,             &! return true if perpetual calendar is in use
+        is_doy_in_interval,       &! return true if day of year is in the provided interval
+        is_today_in_doy_interval, &! return true if today's day of year is in the provided interval
+        is_near_local_noon,       &! return true if near local noon
         is_restart,               &! return true if this is a restart run
         update_rad_dtime,         &! track radiation interval via nstep
+        update_DA_nstep,          &! update the Data Assimulation time step
         timemgr_reset              ! reset values to their defaults, and free memory
 
    ! Public methods, but just to support unit testing:
@@ -72,6 +84,9 @@ module clm_time_manager
    integer,  parameter :: uninit_int = -999999999
    real(r8), parameter :: uninit_r8  = -999999999.0
 
+   ! We'll use this really big year to effectively mean infinitely into the future.
+   integer,  parameter :: really_big_year = 999999999
+
    ! Input
    integer, save ::&
         dtime          = uninit_int,  &! timestep in seconds
@@ -80,18 +95,16 @@ module clm_time_manager
 
    ! Input from CESM driver
    integer, save ::&
-        nelapse       = uninit_int,  &! number of timesteps (or days if negative) to extend a run
         start_ymd     = uninit_int,  &! starting date for run in yearmmdd format
         start_tod     = 0,           &! starting time of day for run in seconds
-        stop_ymd      = uninit_int,  &! stopping date for run in yearmmdd format
-        stop_tod      = 0,           &! stopping time of day for run in seconds
         ref_ymd       = uninit_int,  &! reference date for time coordinate in yearmmdd format
         ref_tod       = 0             ! reference time of day for time coordinate in seconds
    type(ESMF_Calendar), target, save   :: tm_cal       ! calendar
-   type(ESMF_Clock),    save   :: tm_clock     ! model clock   
+   type(ESMF_Clock),    save   :: tm_clock     ! model clock
+   integer,             save   :: tm_clock_step_size_sec ! Cache of clock timestep.
    type(ESMF_Time),     save   :: tm_perp_date ! perpetual date
 
-   ! Data required to restart time manager:
+   ! Data required to restart time manager (only set if timemgr_restart_io is called):
    integer, save :: rst_step_sec          = uninit_int ! timestep size seconds
    integer, save :: rst_start_ymd         = uninit_int ! start date
    integer, save :: rst_start_tod         = uninit_int ! start time of day
@@ -105,91 +118,51 @@ module clm_time_manager
    logical, save :: tm_first_restart_step = .false.    ! true for first step of a restart or branch run
    logical, save :: tm_perp_calendar      = .false.    ! true when using perpetual calendar
    logical, save :: timemgr_set           = .false.    ! true when timemgr initialized
-   integer, save :: nestep                = uninit_int ! ending time-step
+
    !
-   ! Next short-wave radiation calendar day
-   ! 
-   real(r8) :: nextsw_cday = uninit_r8 ! calday from clock of next radiation computation
+   ! The time-step number of startup or last Data Assimulation (DA) restart or pause
+   integer, save :: DA_nstep = 0 ! Last step number that state was modified externally (by DA)
 
    ! Private module methods
 
    private :: timemgr_spmdbcast
    private :: init_calendar
    private :: init_clock
-   private :: calc_nestep
    private :: timemgr_print
    private :: TimeGetymd
    private :: check_timemgr_initialized
+
+   character(len=*), parameter, private :: sourcefile = &
+        __FILE__
 
    !=========================================================================================
 contains
   !=========================================================================================
 
-  subroutine get_timemgr_defaults( calendar_out,      start_ymd_out,     start_tod_out, ref_ymd_out,        &
-       ref_tod_out,       stop_ymd_out,      stop_tod_out,  nelapse_out,        &
-       dtime_out )
-
-    !---------------------------------------------------------------------------------
-    ! get time manager startup default values
-    ! 
-    ! Arguments
-    character(len=*), optional, intent(OUT) :: calendar_out       ! Calendar type
-    integer         , optional, intent(OUT) :: nelapse_out        ! Number of step (or days) to advance
-    integer         , optional, intent(OUT) :: start_ymd_out      ! Start date       (YYYYMMDD)
-    integer         , optional, intent(OUT) :: start_tod_out      ! Start time of day (sec)
-    integer         , optional, intent(OUT) :: ref_ymd_out        ! Reference date   (YYYYMMDD)
-    integer         , optional, intent(OUT) :: ref_tod_out        ! Reference time of day (sec)
-    integer         , optional, intent(OUT) :: stop_ymd_out       ! Stop date        (YYYYMMDD)
-    integer         , optional, intent(OUT) :: stop_tod_out       ! Stop time of day (sec)
-    integer         , optional, intent(OUT) :: dtime_out          ! Time-step (sec)
-    !
-    character(len=*), parameter :: sub = 'clm::get_timemgr_defaults'
-
-    if ( timemgr_set ) call shr_sys_abort( sub//":: timemgr_init or timemgr_restart already called" )
-    if (present(calendar_out)      ) calendar_out       = trim(calendar)
-    if (present(start_ymd_out)     ) start_ymd_out      = start_ymd
-    if (present(start_tod_out)     ) start_tod_out      = start_tod
-    if (present(ref_ymd_out)       ) ref_ymd_out        = ref_ymd
-    if (present(ref_tod_out)       ) ref_tod_out        = ref_tod
-    if (present(stop_ymd_out)      ) stop_ymd_out       = stop_ymd
-    if (present(stop_tod_out)      ) stop_tod_out       = stop_tod
-    if (present(nelapse_out)       ) nelapse_out        = nelapse
-    if (present(dtime_out)         ) dtime_out          = dtime
-
-  end subroutine get_timemgr_defaults
-
-  !=========================================================================================
-
   subroutine set_timemgr_init( calendar_in,      start_ymd_in,     start_tod_in, ref_ymd_in,        &
-       ref_tod_in,       stop_ymd_in,      stop_tod_in,  perpetual_run_in,  &
-       perpetual_ymd_in, nelapse_in,       dtime_in )
+       ref_tod_in, perpetual_run_in, perpetual_ymd_in, dtime_in )
 
     !---------------------------------------------------------------------------------
     ! set time manager startup values
     ! 
     ! Arguments
     character(len=*), optional, intent(IN) :: calendar_in       ! Calendar type
-    integer         , optional, intent(IN) :: nelapse_in        ! Number of step (or days) to advance
     integer         , optional, intent(IN) :: start_ymd_in      ! Start date       (YYYYMMDD)
     integer         , optional, intent(IN) :: start_tod_in      ! Start time of day (sec)
     integer         , optional, intent(IN) :: ref_ymd_in        ! Reference date   (YYYYMMDD)
     integer         , optional, intent(IN) :: ref_tod_in        ! Reference time of day (sec)
-    integer         , optional, intent(IN) :: stop_ymd_in       ! Stop date        (YYYYMMDD)
-    integer         , optional, intent(IN) :: stop_tod_in       ! Stop time of day (sec)
     logical         , optional, intent(IN) :: perpetual_run_in  ! If in perpetual mode or not
     integer         , optional, intent(IN) :: perpetual_ymd_in  ! Perpetual date   (YYYYMMDD)
     integer         , optional, intent(IN) :: dtime_in          ! Time-step (sec)
     !
     character(len=*), parameter :: sub = 'clm::set_timemgr_init'
 
-    if ( timemgr_set ) call shr_sys_abort( sub//":: timemgr_init or timemgr_restart already called" )
+    if ( timemgr_set ) call shr_sys_abort( sub//":: timemgr_init already called" )
     if (present(calendar_in)      ) calendar         = trim(calendar_in)
     if (present(start_ymd_in)     ) start_ymd        = start_ymd_in
     if (present(start_tod_in)     ) start_tod        = start_tod_in
     if (present(ref_ymd_in)       ) ref_ymd          = ref_ymd_in
     if (present(ref_tod_in)       ) ref_tod          = ref_tod_in
-    if (present(stop_ymd_in)      ) stop_ymd         = stop_ymd_in
-    if (present(stop_tod_in)      ) stop_tod         = stop_tod_in
     if (present(perpetual_run_in) )then
        tm_perp_calendar = perpetual_run_in
        if ( tm_perp_calendar ) then
@@ -198,14 +171,17 @@ contains
           perpetual_ymd    = perpetual_ymd_in
        end if
     end if
-    if (present(nelapse_in)       ) nelapse          = nelapse_in
     if (present(dtime_in)         ) dtime            = dtime_in
 
   end subroutine set_timemgr_init
 
   !=========================================================================================
 
-  subroutine timemgr_init( )
+  subroutine timemgr_init(curr_date_in )
+
+    use clm_varctl, only : nsrest, nsrContinue, nsrBranch
+
+    type(ESMF_Time), intent(in), optional :: curr_date_in 
 
     !---------------------------------------------------------------------------------
     ! Initialize the ESMF time manager from the sync clock
@@ -214,13 +190,9 @@ contains
     !
     character(len=*), parameter :: sub = 'clm::timemgr_init'
     integer :: rc                            ! return code
-    integer :: yr, mon, day, tod             ! Year, month, day, and second as integers
     type(ESMF_Time) :: start_date            ! start date for run
-    type(ESMF_Time) :: stop_date             ! stop date for run
-    type(ESMF_Time) :: curr_date             ! temporary date used in logic
     type(ESMF_Time) :: ref_date              ! reference date for time coordinate
-    logical :: run_length_specified = .false.
-    type(ESMF_Time) :: current               ! current date (from clock)
+    type(ESMF_Time) :: curr_date             ! temporary date used in logic
     type(ESMF_TimeInterval) :: day_step_size ! day step size
     type(ESMF_TimeInterval) :: step_size     ! timestep size
     !---------------------------------------------------------------------------------
@@ -243,55 +215,17 @@ contains
     start_date = TimeSetymd( start_ymd, start_tod, "start_date" )
 
     ! Initialize current date
-
-    curr_date = start_date
-
-    ! Initalize stop date.
-
-    stop_date = TimeSetymd( 99991231, stop_tod, "stop_date" )
+    if(present(curr_date_in)) then
+       curr_date = curr_date_in
+    else
+       curr_date = start_date
+    endif
 
     call ESMF_TimeIntervalSet( step_size, s=dtime, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_TimeIntervalSet: setting step_size')
 
     call ESMF_TimeIntervalSet( day_step_size, d=1, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_TimeIntervalSet: setting day_step_size')
-
-    if ( stop_ymd /= uninit_int ) then
-       current = TimeSetymd( stop_ymd, stop_tod, "stop_date" )
-       if ( current < stop_date ) stop_date = current
-       run_length_specified = .true.
-    end if
-    if ( nelapse /= uninit_int ) then
-       if ( nelapse >= 0 ) then
-          current = curr_date + step_size*nelapse
-       else
-          current = curr_date - day_step_size*nelapse
-       end if
-       if ( current < stop_date ) stop_date = current
-       run_length_specified = .true.
-    end if
-    if ( .not. run_length_specified ) then
-       call shr_sys_abort (sub//': Must specify stop_ymd or nelapse')
-    end if
-
-    ! Error check 
-
-    if ( stop_date <= start_date ) then
-       write(iulog,*)sub, ': stop date must be specified later than start date: '
-       call ESMF_TimeGet( start_date, yy=yr, mm=mon, dd=day, s=tod )
-       write(iulog,*) ' Start date (yr, mon, day, tod): ', yr, mon, day, tod
-       call ESMF_TimeGet( stop_date, yy=yr, mm=mon, dd=day, s=tod )
-       write(iulog,*) ' Stop date  (yr, mon, day, tod): ', yr, mon, day, tod
-       call shr_sys_abort
-    end if
-    if ( curr_date >= stop_date ) then
-       write(iulog,*)sub, ': stop date must be specified later than current date: '
-       call ESMF_TimeGet( curr_date, yy=yr, mm=mon, dd=day, s=tod )
-       write(iulog,*) ' Current date (yr, mon, day, tod): ', yr, mon, day, tod
-       call ESMF_TimeGet( stop_date, yy=yr, mm=mon, dd=day, s=tod )
-       write(iulog,*) ' Stop date    (yr, mon, day, tod): ', yr, mon, day, tod
-       call shr_sys_abort
-    end if
 
     ! Initalize reference date for time coordinate.
 
@@ -303,12 +237,17 @@ contains
 
     ! Initialize clock
 
-    call init_clock( start_date, ref_date, curr_date, stop_date )
+    call init_clock( start_date, ref_date, curr_date)
 
     ! Initialize date used for perpetual calendar day calculation.
 
     if (tm_perp_calendar) then
        tm_perp_date = TimeSetymd( perpetual_ymd, 0, "tm_perp_date" )
+    end if
+
+    ! Advance time step to start at nstep=1
+    if (nsrest /= nsrContinue .and. nsrest /= nsrBranch) then
+       call advance_timestep()
     end if
 
     ! Print configuration summary to log file (stdout).
@@ -321,31 +260,62 @@ contains
 
   !=========================================================================================
 
-  subroutine init_clock( start_date, ref_date, curr_date, stop_date )
+  subroutine init_clock( start_date, ref_date, curr_date )
 
     !---------------------------------------------------------------------------------
-    ! Purpose: Initialize the clock based on the start_date, ref_date, and curr_date
-    ! as well as the settings from the namelist specifying the time to stop
+    ! Purpose: Initialize the clock based on the start_date, ref_date and curr_date
     !
+    use ESMF       , only : ESMF_ClockCreate, ESMF_ClockAdvance, esmf_clockiscreated
+
     type(ESMF_Time), intent(in) :: start_date  ! start date for run
     type(ESMF_Time), intent(in) :: ref_date    ! reference date for time coordinate
     type(ESMF_Time), intent(in) :: curr_date   ! current date (equal to start_date)
-    type(ESMF_Time), intent(in) :: stop_date   ! stop date for run
     !
     character(len=*), parameter :: sub = 'clm::init_clock'
+    type(ESMF_Time)             :: stop_date         ! stop date for run
     type(ESMF_TimeInterval)     :: step_size         ! timestep size
     type(ESMF_Time)             :: current           ! current date (from clock)
+    integer                     :: yr, mon, day, tod ! Year, month, day, and second as integers
     integer                     :: rc                ! return code
     !---------------------------------------------------------------------------------
 
     call ESMF_TimeIntervalSet( step_size, s=dtime, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_TimeIntervalSet: setting step_size')
 
+    ! We don't use a stop time in the CTSM clock. Instead, we set the clock to
+    ! effectively have a stop time infinitely far into the future, and rely on other
+    ! mechanisms to tell CTSM when to stop. If we were always using the real ESMF
+    ! library, we could avoid setting the stopTime on the clock. But the ESMF time
+    ! manager included in cime appears to require stopTime.
+    call ESMF_TimeSet(stop_date, yy=really_big_year, mm=12, dd=31, s=0, &
+         calendar=tm_cal, rc=rc)
+    call chkrc(rc, sub//': error return from ESMF_TimeIntervalSet: setting step_size')
+
+    ! Error check 
+
+    if ( stop_date <= start_date ) then
+       write(iulog,*)sub, ': Assumed stop date is earlier than start date: '
+       call ESMF_TimeGet( start_date, yy=yr, mm=mon, dd=day, s=tod )
+       write(iulog,*) ' Start date (yr, mon, day, tod): ', yr, mon, day, tod
+       call ESMF_TimeGet( stop_date, yy=yr, mm=mon, dd=day, s=tod )
+       write(iulog,*) ' Stop date  (yr, mon, day, tod): ', yr, mon, day, tod
+       call shr_sys_abort
+    end if
+    if ( stop_date <= curr_date ) then
+       write(iulog,*)sub, ': Assumed stop date is earlier than current date: '
+       call ESMF_TimeGet( curr_date, yy=yr, mm=mon, dd=day, s=tod )
+       write(iulog,*) ' Current date (yr, mon, day, tod): ', yr, mon, day, tod
+       call ESMF_TimeGet( stop_date, yy=yr, mm=mon, dd=day, s=tod )
+       write(iulog,*) ' Stop date    (yr, mon, day, tod): ', yr, mon, day, tod
+       call shr_sys_abort
+    end if
+
     ! Initialize the clock
 
+    
     tm_clock = ESMF_ClockCreate(name="CLM Time-manager clock", timeStep=step_size, startTime=start_date, &
          stopTime=stop_date, refTime=ref_date, rc=rc)
-    call chkrc(rc, sub//': error return from ESMF_ClockSetup')
+    call chkrc(rc, sub//': error return from ESMF_ClockCreate')
 
     ! Advance clock to the current time (in case of a restart)
 
@@ -357,6 +327,12 @@ contains
        call ESMF_ClockGet(tm_clock, currTime=current )
        call chkrc(rc, sub//': error return from ESMF_ClockGet')
     end do
+
+
+    ! Cache step size, we query it a lot.
+    call ESMF_TimeIntervalGet(step_size, s=tm_clock_step_size_sec, rc=rc)
+    call chkrc(rc, sub//': error return from ESMF_ClockTimeIntervalGet')
+
   end subroutine init_clock
 
   !=========================================================================================
@@ -534,98 +510,49 @@ contains
 
   !=========================================================================================
 
-  subroutine timemgr_restart( )
+  subroutine timemgr_restart()
 
     !---------------------------------------------------------------------------------
-    ! Restart the ESMF time manager using the synclock for ending date.
+    ! On restart do some checkcing to make sure time is synchronized with the clock from CESM.
+    ! Set a couple of variables, and advance the clock, so time is aligned properly.
+   !
+    ! timemgr_init MIST be called before this
     !
+
     character(len=*), parameter :: sub = 'clm::timemgr_restart'
     integer :: rc                            ! return code
     integer :: yr, mon, day, tod             ! Year, month, day, and second as integers
     type(ESMF_Time) :: start_date            ! start date for run
     type(ESMF_Time) :: ref_date              ! reference date for run
     type(ESMF_Time) :: curr_date             ! date of data in restart file
-    type(ESMF_Time) :: stop_date             ! stop date for run
-    type(ESMF_Time) :: current               ! current date (from clock)
     type(ESMF_TimeInterval) :: day_step_size ! day step size
     type(ESMF_TimeInterval) :: step_size     ! timestep size
-    logical :: run_length_specified = .false.
     !---------------------------------------------------------------------------------
-    call timemgr_spmdbcast( )
+    ! Check that timemgr_init was already called
+    if ( .not. check_timemgr_initialized(sub) ) return
 
-    ! Initialize calendar from restart info
-
-    call init_calendar()
-
-    ! Initialize the timestep from restart info
+    ! Initialize the timestep
 
     dtime = rst_step_sec
 
-    ! Initialize start date from restart info
+    ! Check start date from restart info
 
-    start_date = TimeSetymd( rst_start_ymd, rst_start_tod, "start_date" )
+    if (rst_start_ymd .ne. start_ymd .or. rst_start_tod .ne. start_tod) then
+       call shr_sys_abort(sub//'ERROR: mismatch in start date with restart file')
+    endif
 
-    ! Initialize current date from restart info
-
-    curr_date = TimeSetymd( rst_curr_ymd, rst_curr_tod, "curr_date" )
-
-    ! Initialize stop date from sync clock or namelist input
-
-    stop_date = TimeSetymd( 99991231, stop_tod, "stop_date" )
-
-    call ESMF_TimeIntervalSet( step_size, s=dtime, rc=rc )
-    call chkrc(rc, sub//': error return from ESMF_TimeIntervalSet: setting step_size')
+    if (rst_ref_ymd .ne. ref_ymd .or. rst_ref_tod .ne. ref_tod) then
+       call shr_sys_abort(sub//'ERROR: mismatch in reference date with restart file')
+    endif
 
     call ESMF_TimeIntervalSet( day_step_size, d=1, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_TimeIntervalSet: setting day_step_size')
-
-    if    ( stop_ymd /= uninit_int ) then
-       current = TimeSetymd( stop_ymd, stop_tod, "stop_date" )
-       if ( current < stop_date ) stop_date = current
-       run_length_specified = .true.
-    else if ( nelapse /= uninit_int ) then
-       if ( nelapse >= 0 ) then
-          current = curr_date + step_size*nelapse
-       else
-          current = curr_date - day_step_size*nelapse
-       end if
-       if ( current < stop_date ) stop_date = current
-       run_length_specified = .true.
-    end if
-    if ( .not. run_length_specified ) then
-       call shr_sys_abort (sub//': Must specify stop_ymd or nelapse')
-    end if
-
-    ! Error check
-
-    if ( stop_date <= start_date ) then
-       write(iulog,*)sub, ': stop date must be specified later than start date: '
-       call ESMF_TimeGet( start_date, yy=yr, mm=mon, dd=day, s=tod )
-       write(iulog,*) ' Start date (yr, mon, day, tod): ', yr, mon, day, tod
-       call ESMF_TimeGet( stop_date, yy=yr, mm=mon, dd=day, s=tod )
-       write(iulog,*) ' Stop date  (yr, mon, day, tod): ', yr, mon, day, tod
-       call shr_sys_abort
-    end if
-    if ( curr_date >= stop_date ) then
-       write(iulog,*)sub, ': stop date must be specified later than current date: '
-       call ESMF_TimeGet( curr_date, yy=yr, mm=mon, dd=day, s=tod )
-       write(iulog,*) ' Current date (yr, mon, day, tod): ', yr, mon, day, tod
-       call ESMF_TimeGet( stop_date, yy=yr, mm=mon, dd=day, s=tod )
-       write(iulog,*) ' Stop date    (yr, mon, day, tod): ', yr, mon, day, tod
-       call shr_sys_abort
-    end if
 
     ! Initialize nstep_rad_prev from restart info
 
     nstep_rad_prev = rst_nstep_rad_prev
 
     ! Initialize ref date from restart info
-
-    ref_date = TimeSetymd( rst_ref_ymd, rst_ref_tod, "ref_date" )
-
-    ! Initialize clock 
-
-    call init_clock( start_date, ref_date, curr_date, stop_date )
 
     ! Advance the timestep.  
     ! Data from the restart file corresponds to the last timestep of the previous run.
@@ -636,44 +563,7 @@ contains
 
     tm_first_restart_step = .true.
 
-    ! Calculate ending time step
-
-    call calc_nestep( )
-
-    ! Print configuration summary to log file (stdout).
-
-    if (masterproc) call timemgr_print()
-
-    timemgr_set = .true.
-
   end subroutine timemgr_restart
-
-  !=========================================================================================
-
-  subroutine calc_nestep()
-    !---------------------------------------------------------------------------------
-    !
-    ! Calculate ending timestep number
-    ! Calculation of ending timestep number (nestep) assumes a constant stepsize.
-    !
-    character(len=*), parameter :: sub = 'clm::calc_nestep'
-    integer :: ntspday               ! Number of time-steps per day
-    type(ESMF_TimeInterval) :: diff  !
-    type(ESMF_Time) :: start_date    ! start date for run
-    type(ESMF_Time) :: stop_date     ! stop date for run
-    integer :: ndays, nsecs          ! Number of days, seconds to ending time
-    integer :: rc                    ! return code
-    !---------------------------------------------------------------------------------
-
-    call ESMF_ClockGet( tm_clock, stopTime=stop_date, startTime=start_date, rc=rc )
-    call chkrc(rc, sub//': error return from ESMF_ClockGet')
-    ntspday = isecspday/dtime
-    diff = stop_date - start_date
-    call ESMF_TimeIntervalGet( diff, d=ndays, s=nsecs, rc=rc )
-    call chkrc(rc, sub//': error return from ESMF_TimeIntervalGet calculating nestep')
-    nestep = ntspday*ndays + nsecs/dtime
-    if ( mod(nsecs,dtime) /= 0 ) nestep = nestep + 1
-  end subroutine calc_nestep
 
   !=========================================================================================
 
@@ -681,6 +571,8 @@ contains
 
     !---------------------------------------------------------------------------------
     ! Initialize calendar
+    use ESMF        , only : ESMF_CalKind_Flag, ESMF_CALKIND_NOLEAP
+    use ESMF        , only : ESMF_CALKIND_GREGORIAN, ESMF_CalendarCreate
     !
     ! Local variables
     !
@@ -718,10 +610,6 @@ contains
          start_mon = uninit_int,  &! start month
          start_day = uninit_int,  &! start day of month
          start_tod = uninit_int,  &! start time of day
-         stop_yr   = uninit_int,  &! stop year
-         stop_mon  = uninit_int,  &! stop month
-         stop_day  = uninit_int,  &! stop day of month
-         stop_tod  = uninit_int,  &! stop time of day
          ref_yr    = uninit_int,  &! reference year
          ref_mon   = uninit_int,  &! reference month
          ref_day   = uninit_int,  &! reference day of month
@@ -732,14 +620,13 @@ contains
          curr_tod  = uninit_int    ! current time of day
     integer(ESMF_KIND_I8) :: step_no
     type(ESMF_Time) :: start_date! start date for run
-    type(ESMF_Time) :: stop_date ! stop date for run
     type(ESMF_Time) :: curr_date ! date of data in restart file
     type(ESMF_Time) :: ref_date  ! reference date
     type(ESMF_TimeInterval) :: step ! Time-step
     !---------------------------------------------------------------------------------
 
     call ESMF_ClockGet( tm_clock, startTime=start_date, currTime=curr_date, &
-         refTime=ref_date, stopTime=stop_date, timeStep=step, &
+         refTime=ref_date, timeStep=step, &
          advanceCount=step_no, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_ClockGet')
     nstep = step_no
@@ -752,9 +639,6 @@ contains
     call ESMF_TimeGet( start_date, yy=start_yr, mm=start_mon, dd=start_day, &
          s=start_tod, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_TimeGet')
-    call ESMF_TimeGet( stop_date, yy=stop_yr, mm=stop_mon, dd=stop_day, &
-         s=stop_tod, rc=rc )
-    call chkrc(rc, sub//': error return from ESMF_TimeGet')
     call ESMF_TimeGet( ref_date, yy=ref_yr, mm=ref_mon, dd=ref_day, s=ref_tod, &
          rc=rc )
     call chkrc(rc, sub//': error return from ESMF_TimeGet')
@@ -766,12 +650,9 @@ contains
     write(iulog,*)'  Timestep size (seconds):  ', step_sec
     write(iulog,*)'  Start date (yr mon day tod):     ', start_yr, start_mon, &
          start_day, start_tod
-    write(iulog,*)'  Stop date (yr mon day tod):      ', stop_yr, stop_mon, &
-         stop_day, stop_tod
     write(iulog,*)'  Reference date (yr mon day tod): ', ref_yr, ref_mon, &
          ref_day, ref_tod
     write(iulog,*)'  Current step number:      ', nstep
-    write(iulog,*)'  Ending step number:       ', nestep
     write(iulog,*)'  Current date (yr mon day tod):   ', curr_yr, curr_mon, &
          curr_day, curr_tod
 
@@ -791,6 +672,7 @@ contains
   subroutine advance_timestep()
 
     ! Increment the timestep number.
+    use ESMF       , only : ESMF_ClockAdvance
 
     character(len=*), parameter :: sub = 'clm::advance_timestep'
     integer :: rc
@@ -804,30 +686,6 @@ contains
 
   !=========================================================================================
 
-  subroutine get_clock( clock )
-
-    ! Return the ESMF clock
-
-    type(ESMF_Clock), intent(inout) :: clock
-
-    character(len=*), parameter :: sub = 'clm::get_clock'
-    type(ESMF_TimeInterval) :: step_size
-    type(ESMF_Time) :: start_date, stop_date, ref_date
-    integer :: rc
-
-    call check_timemgr_initialized(sub)
-
-    call ESMF_ClockGet( tm_clock, timeStep=step_size, startTime=start_date, &
-         stoptime=stop_date, reftime=ref_date, rc=rc )
-    call chkrc(rc, sub//': error return from ESMF_ClockGet')
-    call ESMF_ClockSet(clock, timeStep=step_size, startTime=start_date, &
-         stoptime=stop_date, reftime=ref_date, rc=rc)
-    call chkrc(rc, sub//': error return from ESMF_ClockSet')
-
-  end subroutine get_clock
-
-  !=========================================================================================
-
   function get_curr_ESMF_Time( )
 
     ! Return the current time as ESMF_Time
@@ -836,7 +694,7 @@ contains
     character(len=*), parameter :: sub = 'clm::get_curr_ESMF_Time'
     integer :: rc
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call ESMF_ClockGet( tm_clock, currTime=get_curr_ESMF_Time, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_ClockGet')
@@ -850,16 +708,10 @@ contains
     ! Return the step size in seconds.
 
     character(len=*), parameter :: sub = 'clm::get_step_size'
-    type(ESMF_TimeInterval) :: step_size       ! timestep size
-    integer :: rc
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
-    call ESMF_ClockGet(tm_clock, timeStep=step_size, rc=rc)
-    call chkrc(rc, sub//': error return from ESMF_ClockGet')
-
-    call ESMF_TimeIntervalGet(step_size, s=get_step_size, rc=rc)
-    call chkrc(rc, sub//': error return from ESMF_ClockTimeIntervalGet')
+    get_step_size = tm_clock_step_size_sec
 
   end function get_step_size
 
@@ -872,6 +724,13 @@ contains
     get_step_size_real = real(get_step_size(), r8)
 
   end function get_step_size_real
+
+  !=========================================================================================
+
+  subroutine update_DA_nstep()
+     ! Update the Data Assimulation time-step to the current time step, since DA has been done
+     DA_nstep = get_nstep()
+  end subroutine update_DA_nstep
 
   !=========================================================================================
 
@@ -904,7 +763,7 @@ contains
 
     character(len=*), parameter :: sub = 'clm::get_rad_step_size'
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     if (nstep_rad_prev == uninit_int ) then
        get_rad_step_size=get_step_size()
@@ -924,7 +783,7 @@ contains
     integer :: rc
     integer(ESMF_KIND_I8) :: step_no
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call ESMF_ClockGet(tm_clock, advanceCount=step_no, rc=rc)
     call chkrc(rc, sub//': error return from ESMF_ClockGet')
@@ -932,6 +791,18 @@ contains
     get_nstep = step_no
 
   end function get_nstep
+
+  !=========================================================================================
+
+  integer function get_nstep_since_startup_or_lastDA_restart_or_pause()
+
+    ! Return the number of time-steps since the restart file was modified
+
+    character(len=*), parameter :: sub = 'clm::get_nstep_since_rest_mod'
+
+    get_nstep_since_startup_or_lastDA_restart_or_pause = get_nstep() - DA_nstep
+
+  end function get_nstep_since_startup_or_lastDA_restart_or_pause
 
   !=========================================================================================
 
@@ -957,7 +828,7 @@ contains
     type(ESMF_TimeInterval) :: off
     !-----------------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call ESMF_ClockGet( tm_clock, currTime=date, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_ClockGet')
@@ -1003,7 +874,7 @@ contains
     type(ESMF_TimeInterval) :: DelTime
     !-----------------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call ESMF_ClockGet( tm_clock, currTime=date, rc=rc )
     ! Get time of day add it to perpetual date
@@ -1047,7 +918,7 @@ contains
     type(ESMF_Time) :: date
     !-----------------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call ESMF_ClockGet(tm_clock, prevTime=date, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_ClockGet')
@@ -1076,7 +947,7 @@ contains
     type(ESMF_Time) :: date
     !-----------------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call ESMF_ClockGet(tm_clock, startTime=date, rc=rc)
     call chkrc(rc, sub//': error return from ESMF_ClockGet')
@@ -1102,7 +973,7 @@ contains
     character(len=*), parameter :: sub = 'clm::get_driver_start_ymd'
     !-----------------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     if ( start_ymd == uninit_int )then
        call shr_sys_abort( sub//': error driver start date is NOT set yet' )
@@ -1139,7 +1010,7 @@ contains
     type(ESMF_Time) :: date
     !-----------------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call ESMF_ClockGet(tm_clock, refTime=date, rc=rc)
     call chkrc(rc, sub//': error return from ESMF_ClockGet')
@@ -1168,7 +1039,7 @@ contains
     type(ESMF_TimeInterval) :: diff
     !-----------------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call ESMF_ClockGet( tm_clock, currTime=cdate, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_ClockGet')
@@ -1202,7 +1073,7 @@ contains
     type(ESMF_TimeInterval) :: diff
     !-----------------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call ESMF_ClockGet(tm_clock, prevTime=date, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_ClockGet for prevTime')
@@ -1216,27 +1087,42 @@ contains
 
   !=========================================================================================
 
-  function get_curr_calday(offset)
+  function get_curr_calday(offset, reuse_day_365_for_day_366)
 
     ! Return calendar day at end of current timestep with optional offset.
     ! Calendar day 1.0 = 0Z on Jan 1.
 
     ! Arguments
     integer, optional, intent(in) :: offset  ! Offset from current time in seconds.
-    ! Positive for future times, negative 
+    ! Positive for future times, negative
     ! for previous times.
+
+    ! If present and true, then day 366 (i.e., the last day of the year on leap years when
+    ! using a Gregorian calendar) reuses day 365. Note that this leads to non-monotonic
+    ! values throughout the year. This is needed in situations where the calday is used
+    ! in code that assumes a 365 day year and won't work right for day 366, such as
+    ! shr_orb_decl.
+    logical, optional, intent(in) :: reuse_day_365_for_day_366
+
     ! Return value
     real(r8) :: get_curr_calday
 
     ! Local variables
     character(len=*), parameter :: sub = 'clm::get_curr_calday'
     integer :: rc
+    logical :: l_reuse_day_365_for_day_366  ! local version of reuse_day_365_for_day_366
     type(ESMF_Time) :: date
     type(ESMF_TimeInterval) :: off, diurnal
     integer :: year, month, day, tod
     !-----------------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
+
+    if (present(reuse_day_365_for_day_366)) then
+       l_reuse_day_365_for_day_366 = reuse_day_365_for_day_366
+    else
+       l_reuse_day_365_for_day_366 = .false.
+    end if
 
     call ESMF_ClockGet( tm_clock, currTime=date, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_ClockGet')
@@ -1269,13 +1155,15 @@ contains
     !!!! current shr_orb_decl calculation can't handle days > 366.                      !!!!!!
     !!!!       Dani Bundy-Coleman and Erik Kluzek Aug/2008                              !!!!!!
     !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-    if ( (get_curr_calday > 366.0) .and. (get_curr_calday <= 367.0) .and. &
-         (trim(calendar) == GREGORIAN_C) )then
-       get_curr_calday = get_curr_calday - 1.0_r8
+    if (l_reuse_day_365_for_day_366) then
+       if ( (get_curr_calday > 366.0) .and. (get_curr_calday <= 367.0) .and. &
+            (trim(calendar) == GREGORIAN_C) )then
+          get_curr_calday = get_curr_calday - 1.0_r8
+       end if
     end if
     !!!!!!!!!!!!!! END HACK TO ENABLE Gregorian CALENDAR WITH SHR_ORB !!!!!!!!!!!!!!!!!!!!!!!!
     !----------------------------------------------------------------------------------------!
-    if ( (get_curr_calday < 1.0) .or. (get_curr_calday > 366.0) )then
+    if ( (get_curr_calday < 1.0) .or. (get_curr_calday > 367.0) )then
        write(iulog,*) sub, ' = ', get_curr_calday
        if ( present(offset) ) write(iulog,*) 'offset = ', offset
        call shr_sys_abort( sub//': error get_curr_calday out of bounds' )
@@ -1285,15 +1173,54 @@ contains
 
   !=========================================================================================
 
-  function get_calday(ymd, tod)
+  function get_prev_calday(reuse_day_365_for_day_366)
+
+    ! Return calendar day at beginning of current timestep.
+    ! Calendar day 1.0 = 0Z on Jan 1.
+
+    ! If present and true, then day 366 (i.e., the last day of the year on leap years when
+    ! using a Gregorian calendar) reuses day 365. Note that this leads to non-monotonic
+    ! values throughout the year. This is needed in situations where the calday is used
+    ! in code that assumes a 365 day year and won't work right for day 366, such as
+    ! shr_orb_decl.
+    logical, optional, intent(in) :: reuse_day_365_for_day_366
+
+    ! Return value
+    real(r8) :: get_prev_calday
+
+    character(len=*), parameter :: sub = 'clm::get_prev_calday'
+    !-----------------------------------------------------------------------------------------
+
+    if ( .not. check_timemgr_initialized(sub) ) return
+
+    get_prev_calday = get_curr_calday( &
+         offset = -dtime, &
+         reuse_day_365_for_day_366 = reuse_day_365_for_day_366)
+
+  end function get_prev_calday
+
+  !=========================================================================================
+
+  function get_calday(ymd, tod, reuse_day_365_for_day_366)
 
     ! Return calendar day corresponding to specified time instant.
     ! Calendar day 1.0 = 0Z on Jan 1.
+
+    ! If the current run is using a Gregorian calendar, then the year is important, in
+    ! that it determines whether or not we're in a leap year for the sake of determining
+    ! the calendar day.
 
     ! Arguments
     integer, intent(in) :: &
          ymd,   &! date in yearmmdd format
          tod     ! time of day (seconds past 0Z)
+
+    ! If present and true, then day 366 (i.e., the last day of the year on leap years when
+    ! using a Gregorian calendar) reuses day 365. Note that this leads to non-monotonic
+    ! values throughout the year. This is needed in situations where the calday is used
+    ! in code that assumes a 365 day year and won't work right for day 366, such as
+    ! shr_orb_decl.
+    logical, optional, intent(in) :: reuse_day_365_for_day_366
 
     ! Return value
     real(r8) :: get_calday
@@ -1301,8 +1228,15 @@ contains
     ! Local variables
     character(len=*), parameter :: sub = 'clm::get_calday'
     integer :: rc                 ! return code
+    logical :: l_reuse_day_365_for_day_366  ! local version of reuse_day_365_for_day_366
     type(ESMF_Time) :: date
     !-----------------------------------------------------------------------------------------
+
+    if (present(reuse_day_365_for_day_366)) then
+       l_reuse_day_365_for_day_366 = reuse_day_365_for_day_366
+    else
+       l_reuse_day_365_for_day_366 = .false.
+    end if
 
     date = TimeSetymd( ymd, tod, "get_calday" )
     call ESMF_TimeGet( date, dayOfYear_r8=get_calday, rc=rc )
@@ -1313,13 +1247,15 @@ contains
 !!!! current shr_orb_decl calculation can't handle days > 366.                      !!!!!!
 !!!!       Dani Bundy-Coleman and Erik Kluzek Aug/2008                              !!!!!!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-    if ( (get_calday > 366.0) .and. (get_calday <= 367.0) .and. &
-         (trim(calendar) == GREGORIAN_C) )then
-       get_calday = get_calday - 1.0_r8
+    if (l_reuse_day_365_for_day_366) then
+       if ( (get_calday > 366.0) .and. (get_calday <= 367.0) .and. &
+            (trim(calendar) == GREGORIAN_C) )then
+          get_calday = get_calday - 1.0_r8
+       end if
     end if
 !!!!!!!!!!!!!! END HACK TO ENABLE Gregorian CALENDAR WITH SHR_ORB !!!!!!!!!!!!!!!!!!!!!!!!
     !----------------------------------------------------------------------------------------!
-    if ( (get_calday < 1.0) .or. (get_calday > 366.0) )then
+    if ( (get_calday < 1.0) .or. (get_calday > 367.0) )then
        write(iulog,*) sub, ' = ', get_calday
        call shr_sys_abort( sub//': error calday out of range' )
     end if
@@ -1341,10 +1277,99 @@ contains
 
   !=========================================================================================
 
-  integer function get_days_per_year( offset )
+  function get_doy_tomorrow(doy_today) result(doy_tomorrow)
 
     !---------------------------------------------------------------------------------
-    ! Get the number of days per year for currrent year
+    ! Given a day of the year (doy_today), return the next day of the year
+
+    integer, intent(in) :: doy_today
+    integer             :: doy_tomorrow
+    integer             :: days_in_year
+    character(len=*), parameter :: sub = 'clm::get_doy_tomorrow'
+
+    ! Use get_prev_days_per_year() instead of get_curr_days_per_year() because the latter, in the last timestep of a year, actually returns the number of days in the NEXT year.
+    days_in_year = get_prev_days_per_year()
+
+    if ( doy_today < 1 .or. doy_today > days_in_year )then
+       write(iulog,*) 'doy_today    = ', doy_today
+       write(iulog,*) 'days_in_year = ', days_in_year
+       call shr_sys_abort( sub//': error doy_today out of range' )
+    end if
+
+    if (doy_today == days_in_year) then
+        doy_tomorrow = 1
+    else
+        doy_tomorrow = doy_today + 1
+    end if
+  end function get_doy_tomorrow
+
+  !=========================================================================================
+
+  real(r8) function get_average_days_per_year()
+
+    !---------------------------------------------------------------------------------
+    ! Get the average number of days per year for the given calendar.
+    !
+    ! This should be used, for example, when converting a parameter from units of
+    ! per-year to units of per-second (so that the parameter will have a fixed, constant
+    ! value rather than a slightly different value on leap years vs. non-leap years).
+
+    real(r8) :: avg_days_per_year
+    real(r8) :: curr_days_per_year
+
+    real(r8), parameter :: days_per_year_noleap = 365._r8
+
+    ! From the definition of ESMF_CALKIND_GREGORIAN in
+    ! https://earthsystemmodeling.org/docs/release/latest/ESMF_refdoc/node6.html: "In the
+    ! Gregorian calendar every fourth year is a leap year in which February has 29 and not
+    ! 28 days; however, years divisible by 100 are not leap years unless they are also
+    ! divisible by 400." This results in an average number of days per year of 365.2425.
+    real(r8), parameter :: days_per_year_gregorian = 365.2425_r8
+
+    character(len=*), parameter :: subname = 'get_average_days_per_year'
+    !---------------------------------------------------------------------------------
+
+    ! BUG(wjs, 2022-02-01, ESCOMP/CTSM#1624) Ideally we would use ESMF_CalendarGet here,
+    ! but that currently isn't possible (see notes in issue 1624 for details)
+    if (to_upper(calendar) == NO_LEAP_C) then
+       avg_days_per_year = days_per_year_noleap
+    else if (to_upper(calendar) == GREGORIAN_C) then
+       avg_days_per_year = days_per_year_gregorian
+    else
+       call shr_sys_abort(subname//' ERROR: unrecognized calendar specified= '//trim(calendar))
+    end if
+
+    ! Paranoia: Since we're using a hard-coded value, let's make sure that the user hasn't
+    ! done some customizations to the calendar that change the days per year from what we
+    ! expect: Compare the hard-coded value with the number of days per year in the
+    ! current year, which comes from the actual ESMF calendar; the two should be close.
+    ! (This check can be removed once we address issue 1624, making the results of this
+    ! function depend on the actual ESMF calendar instead of a hard-coded value.)
+    curr_days_per_year = get_curr_days_per_year()
+    if (abs(avg_days_per_year - curr_days_per_year) > 1._r8) then
+       write(iulog,*) 'ERROR: hard-coded average days per year differs by more than expected'
+       write(iulog,*) 'from current days per year. Are you using a non-standard calendar?'
+       write(iulog,*) 'avg_days_per_year (hard-coded)          = ', avg_days_per_year
+       write(iulog,*) 'curr_days_per_year (from ESMF calendar) = ', curr_days_per_year
+       write(iulog,*) 'You can fix this by changing the hard-coded parameters in '//subname
+       write(iulog,*) 'in file: '//sourcefile
+       call shr_sys_abort(subname//' ERROR: hard-coded average days per year differs by more than expected')
+    end if
+
+    get_average_days_per_year = avg_days_per_year
+
+  end function get_average_days_per_year
+
+  !=========================================================================================
+
+  integer function get_curr_days_per_year( offset )
+
+    !---------------------------------------------------------------------------------
+    ! Get the number of days per year for the year as of the end of the current time step
+    ! (or offset from the end of the current time step, if offset is provided).
+    !
+    ! For the last time step of the year, note that the this will give the number of days
+    ! per year in the about-to-start year, not in the just-finishing year.
 
     !
     ! Arguments
@@ -1352,13 +1377,13 @@ contains
     ! Positive for future times, negative 
     ! for previous times.
 
-    character(len=*), parameter :: sub = 'clm::get_days_per_year'
+    character(len=*), parameter :: sub = 'clm::get_curr_days_per_year'
     integer         :: yr, mon, day, tod ! current date year, month, day and time-of-day
     type(ESMF_Time) :: eDate             ! ESMF date
     integer         :: rc                ! ESMF return code
     !---------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     if ( present(offset) )then
        call get_curr_date(yr, mon, day, tod, offset )
@@ -1366,10 +1391,28 @@ contains
        call get_curr_date(yr, mon, day, tod )
     end if
     eDate = TimeSetymd( ymd=yr*10000+1231, tod=0, desc="end of year" )
-    call ESMF_TimeGet( eDate, dayOfYear=get_days_per_year, rc=rc )
+    call ESMF_TimeGet( eDate, dayOfYear=get_curr_days_per_year, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_TimeGet')
 
-  end function get_days_per_year
+  end function get_curr_days_per_year
+
+  !=========================================================================================
+
+  integer function get_prev_days_per_year()
+
+    !---------------------------------------------------------------------------------
+    ! Get the number of days per year for the year as of the beginning of the current time step
+    !
+    ! For the last time step of the year, note that the this will give the number of days
+    ! per year in the just-finishing year.
+
+    character(len=*), parameter :: sub = 'clm::get_prev_days_per_year'
+
+    if ( .not. check_timemgr_initialized(sub) ) return
+
+    get_prev_days_per_year = get_curr_days_per_year(offset = -dtime)
+
+  end function get_prev_days_per_year
 
   !=========================================================================================
 
@@ -1391,10 +1434,10 @@ contains
     real(r8) :: cday               ! current calendar day (1.0 = 0Z on Jan 1)
     real(r8) :: days_per_year      ! days per year
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     cday          = get_curr_calday(offset=offset)
-    days_per_year = get_days_per_year()
+    days_per_year = get_curr_days_per_year(offset=offset)
 
     get_curr_yearfrac = (cday - 1._r8)/days_per_year
 
@@ -1412,9 +1455,9 @@ contains
     ! Arguments
     real(r8) :: get_prev_yearfrac  ! function result
     
-    character(len=*), parameter :: sub = 'clm::get_curr_yearfrac'
+    character(len=*), parameter :: sub = 'clm::get_prev_yearfrac'
     
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
     
     get_prev_yearfrac = get_curr_yearfrac(offset = -dtime)
 
@@ -1459,18 +1502,108 @@ contains
 
   !=========================================================================================
 
-  subroutine set_nextsw_cday( nextsw_cday_in )
+  integer function get_local_timestep_time( londeg, offset )
 
-    ! Set the next radiation calendar day, so that radiation step can be calculated
+    !---------------------------------------------------------------------------------
+    ! Get the local time for this longitude that is evenly divisible by the time-step
     !
+    ! uses
+    use clm_varcon, only: degpsec, isecspday
     ! Arguments
-    real(r8), intent(IN) :: nextsw_cday_in ! input calday of next radiation computation
+    real(r8)         , intent(in) :: londeg  ! Longitude in degrees
+    integer, optional, intent(in) :: offset  ! Offset from current time in seconds (either sign)
 
-    character(len=*), parameter :: sub = 'clm::set_nextsw_cday'
+    ! Local variables
+    integer  :: yr, mon, day    ! year, month, day, unused
+    integer  :: secs            ! seconds into the day
+    real(r8) :: lon             ! positive longitude
+    integer  :: offset_sec      ! offset seconds (either 0 for current time or -dtime for previous time)
+    !---------------------------------------------------------------------------------
+    if ( present(offset) ) then
+       offset_sec = offset
+    else
+       offset_sec = 0
+    end if
+    SHR_ASSERT( londeg >= -180.0_r8, "londeg must be greater than -180" )
+    SHR_ASSERT( londeg <= 360.0_r8,  "londeg must be less than 360" )
+    call  get_curr_date(yr, mon, day, secs, offset=offset_sec )
+    lon = londeg
+    if ( lon < 0.0_r8 ) lon = lon + 360.0_r8
+    get_local_timestep_time  = secs + nint((lon/degpsec)/real(dtime,r8))*dtime
+    get_local_timestep_time  = mod(get_local_timestep_time,isecspday)
+  end function get_local_timestep_time
 
-    nextsw_cday = nextsw_cday_in
+  !=========================================================================================
 
-  end subroutine set_nextsw_cday
+  integer function get_local_time( londeg, starttime, offset )
+
+    !---------------------------------------------------------------------------------
+    ! Get the local time for this longitude
+    !
+    ! uses
+    use clm_varcon, only: degpsec, isecspday
+    ! Arguments
+    real(r8)         , intent(in) :: londeg       ! Longitude in degrees
+    integer, optional, intent(in) :: starttime    ! Start time (sec)
+    integer, optional, intent(in) :: offset       ! Offset from current time in seconds (either sign)
+
+    ! Local variables
+    integer  :: yr, mon, day    ! year, month, day, unused
+    integer  :: secs            ! seconds into the day
+    integer  :: start           ! start seconds
+    integer  :: offset_sec      ! offset seconds (either 0 for current time or -dtime for previous time)
+    real(r8) :: lon             ! positive longitude
+    !---------------------------------------------------------------------------------
+    if ( present(starttime) ) then
+       start = starttime
+    else
+       start = 0
+    end if
+    if ( present(offset) ) then
+       offset_sec = offset
+    else
+       offset_sec = 0
+    end if
+    SHR_ASSERT( start >= 0,            "starttime must be greater than or equal to zero" )
+    SHR_ASSERT( start <= isecspday,    "starttime must be less than or equal to number of seconds in a day" )
+    SHR_ASSERT( londeg >= -180.0_r8,   "londeg must be greater than -180" )
+    SHR_ASSERT( londeg <= 360.0_r8,    "londeg must be less than 360" )
+    SHR_ASSERT( (offset_sec == 0) .or. (offset_sec == -dtime), "offset must be zero or negative time-step" )
+    call  get_curr_date(yr, mon, day, secs, offset=offset_sec )
+    lon = londeg
+    if ( lon < 0.0_r8 ) lon = lon + 360.0_r8
+    get_local_time  = modulo(secs + nint(londeg/degpsec), isecspday)
+    get_local_time  = modulo(get_local_time - start,isecspday)
+  end function get_local_time
+
+  !=========================================================================================
+
+  logical function is_near_local_noon( londeg, deltasec )
+
+    !---------------------------------------------------------------------------------
+    ! Is this longitude near it's local noon?
+    !
+    ! uses
+    use clm_varcon, only: degpsec, isecspday
+    ! Arguments
+    real(r8), intent(in) :: londeg   ! Longitude in degrees
+    integer , intent(in) :: deltasec ! Number of seconds before or after local noon
+    
+    ! Local variables
+    integer :: local_secs                         ! Local time in seconds
+    integer, parameter :: noonsec = isecspday / 2 ! seconds at local noon
+    !---------------------------------------------------------------------------------
+    SHR_ASSERT( deltasec < noonsec, "deltasec must be less than 12 hours" )
+    local_secs = get_local_timestep_time( londeg )
+
+    if ( local_secs >= (noonsec - deltasec) .and. local_secs <= (noonsec + deltasec)) then
+       is_near_local_noon = .true.
+    else
+       is_near_local_noon = .false.
+    end if
+
+    !---------------------------------------------------------------------------------
+  end function is_near_local_noon
 
   !=========================================================================================
  
@@ -1490,7 +1623,7 @@ contains
  
     character(len=*), parameter :: sub = 'clm::is_beg_curr_day'
 
-     call check_timemgr_initialized(sub)
+     if ( .not. check_timemgr_initialized(sub) ) return
 
      call get_curr_date(yr, mon, day, tod)
      is_beg_curr_day = ( tod == dtime )
@@ -1517,7 +1650,7 @@ contains
     character(len=*), parameter :: sub = 'clm::is_end_curr_day'
     !---------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call get_curr_date(yr, mon, day, tod)
     is_end_curr_day = (tod == 0)
@@ -1541,7 +1674,7 @@ contains
     character(len=*), parameter :: sub = 'clm::is_end_curr_month'
     !---------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call get_curr_date(yr, mon, day, tod)
     is_end_curr_month = (day == 1  .and.  tod == 0)
@@ -1564,7 +1697,7 @@ contains
     character(len=*), parameter :: subname = 'is_beg_curr_year'
     !-----------------------------------------------------------------------
 
-    call check_timemgr_initialized(subname)
+    if ( .not. check_timemgr_initialized(subname) ) return
 
     call get_curr_date(yr, mon, day, tod)
     is_beg_curr_year = (mon == 1 .and. day == 1 .and. tod == dtime)
@@ -1587,7 +1720,7 @@ contains
     character(len=*), parameter :: subname = 'is_end_curr_year'
     !-----------------------------------------------------------------------
 
-    call check_timemgr_initialized(subname)
+    if ( .not. check_timemgr_initialized(subname) ) return
 
     call get_curr_date(yr, mon, day, tod)
     is_end_curr_year = (mon == 1 .and. day == 1 .and. tod == 0)
@@ -1600,7 +1733,7 @@ contains
   logical function is_first_step()
 
     !---------------------------------------------------------------------------------
-    ! Return true on first step of initial run only.
+    ! Return true on first step of startup and hybrid runs.
 
     ! Local variables
     character(len=*), parameter :: sub = 'clm::is_first_step'
@@ -1609,12 +1742,12 @@ contains
     integer(ESMF_KIND_I8) :: step_no
     !---------------------------------------------------------------------------------
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     call ESMF_ClockGet( tm_clock, advanceCount=step_no, rc=rc )
     call chkrc(rc, sub//': error return from ESMF_ClockGet')
     nstep = step_no
-    is_first_step = (nstep == 0)
+    is_first_step = (nstep == 1)
 
   end function is_first_step
   !=========================================================================================
@@ -1624,7 +1757,7 @@ contains
     ! Return true on first step of restart or branch run only.
     character(len=*), parameter :: sub = 'clm::is_first_restart_step'
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     is_first_restart_step = tm_first_restart_step
 
@@ -1638,39 +1771,11 @@ contains
     ! the first step of a startup, restart or branch run.
     character(len=*), parameter :: sub = 'clm::is_first_step_of_this_run_segment'
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     is_first_step_of_this_run_segment = (is_first_step() .or. is_first_restart_step())
 
   end function is_first_step_of_this_run_segment
-
-  !=========================================================================================
-
-  logical function is_last_step()
-
-    !---------------------------------------------------------------------------------
-    ! Return true on last timestep.
-
-    ! Local variables
-    character(len=*), parameter :: sub = 'clm::is_last_step'
-    type(ESMF_Time) :: stop_date
-    type(ESMF_Time) :: curr_date
-    type(ESMF_TimeInterval) :: time_step
-    integer :: rc
-    !---------------------------------------------------------------------------------
-
-    call check_timemgr_initialized(sub)
-
-    call ESMF_ClockGet( tm_clock, stopTime=stop_date, &
-         currTime=curr_date, TimeStep=time_step, rc=rc )
-    call chkrc(rc, sub//': error return from ESMF_ClockGet')
-    if ( curr_date+time_step > stop_date ) then
-       is_last_step = .true.
-    else
-       is_last_step = .false.
-    end if
-
-  end function is_last_step
 
   !=========================================================================================
 
@@ -1679,11 +1784,63 @@ contains
     ! Return true on last timestep.
     character(len=*), parameter :: sub = 'clm::is_perpetual'
 
-    call check_timemgr_initialized(sub)
+    if ( .not. check_timemgr_initialized(sub) ) return
 
     is_perpetual = tm_perp_calendar
 
   end function is_perpetual
+
+  !=========================================================================================
+
+  logical function is_doy_in_interval(start, end, doy)
+
+    ! Return true if day of year is in the provided interval.
+    ! Does not treat leap years differently from normal years.
+    ! Arguments
+    integer, intent(in) :: start ! start of interval (day of year)
+    integer, intent(in) :: end ! end of interval (day of year)
+    integer, intent(in) :: doy ! day of year to query
+    
+    ! Local variables
+    logical :: window_crosses_newyear
+
+    character(len=*), parameter :: sub = 'clm::is_doy_in_interval'
+
+    window_crosses_newyear = end < start
+
+    if (window_crosses_newyear .and. &
+        (doy >= start .or. doy <= end)) then
+       is_doy_in_interval = .true.
+    else if (.not. window_crosses_newyear .and. &
+        (doy >= start .and. doy <= end)) then
+       is_doy_in_interval = .true.
+    else
+       is_doy_in_interval = .false.
+    end if
+    
+  end function is_doy_in_interval
+
+  !=========================================================================================
+
+  logical function is_today_in_doy_interval(start, end)
+
+    ! Return true if today's day of year is in the provided interval.
+    ! Does not treat leap years differently from normal years.
+    ! Arguments
+    integer, intent(in) :: start ! start of interval (day of year)
+    integer, intent(in) :: end ! end of interval (day of year)
+
+    ! Local variable(s)
+    integer :: doy_today
+
+    character(len=*), parameter :: sub = 'clm::is_today_in_doy_interval'
+
+    ! Get doy of beginning of current timestep
+    doy_today = get_prev_calday()
+
+    is_today_in_doy_interval = is_doy_in_interval(start, end, doy_today)
+
+  end function is_today_in_doy_interval
 
   !=========================================================================================
 
@@ -1720,6 +1877,7 @@ contains
   !=========================================================================================
 
   subroutine chkrc(rc, mes)
+    use ESMF        , only : ESMF_SUCCESS
     integer, intent(in)          :: rc   ! return code from time management library
     character(len=*), intent(in) :: mes  ! error message
     if ( rc == ESMF_SUCCESS ) return
@@ -1781,7 +1939,7 @@ contains
 
   !=========================================================================================
   
-  subroutine check_timemgr_initialized(caller)
+  logical function check_timemgr_initialized(caller)
     !
     ! !DESCRIPTION:
     ! Checks if the time manager has been initialized. If not, aborts with an error
@@ -1799,9 +1957,12 @@ contains
     
     if (.not. timemgr_set) then
        call shr_sys_abort(trim(caller)//":: Time manager has not been initialized")
+       check_timemgr_initialized = .false.
+    else
+       check_timemgr_initialized = .true.
     end if
     
-  end subroutine check_timemgr_initialized
+  end function check_timemgr_initialized
 
   !-----------------------------------------------------------------------
   subroutine timemgr_reset()
@@ -1812,6 +1973,9 @@ contains
     ! All unit tests that modify the time manager should call this routine in their
     ! teardown section.
     !
+    ! It is safe to call this subroutine even if the time manager hasn't been initialized.
+    ! (In this case, this reset routine won't do anything.)
+    !
     ! Note: we could probably get away with doing much less resetting than is currently
     ! done here. For example, we could simply set timemgr_set = .false., and deallocate
     ! anything that needs deallocation. That would provide the benefit of less
@@ -1821,6 +1985,7 @@ contains
     ! does not explicitly initialize all variables).
     !
     ! !USES:
+    use ESMF      , only : ESMF_ClockDestroy
     !
     ! !ARGUMENTS:
     !
@@ -1839,17 +2004,21 @@ contains
     ! could simply set to time manager instance to a new instance of the derived type.
     ! ------------------------------------------------------------------------
 
+    if (.not. timemgr_set) then
+       ! If the time manager hasn't been initialized, then we don't need to do anything.
+       ! This logic makes it safe to call this reset routine even in cases where the time
+       ! manager hasn't been initialized.
+       return
+    end if
+
     calendar = NO_LEAP_C
 
     dtime          = uninit_int
     dtime_rad      = uninit_int
     nstep_rad_prev = uninit_int
     
-    nelapse   = uninit_int
     start_ymd = uninit_int
     start_tod = 0
-    stop_ymd  = uninit_int
-    stop_tod  = 0
     ref_ymd   = uninit_int
     ref_tod   = 0
 
@@ -1867,10 +2036,7 @@ contains
     tm_first_restart_step = .false.
     tm_perp_calendar      = .false.
     timemgr_set           = .false.
-    nestep                = uninit_int
 
-    nextsw_cday = uninit_r8
-    
     ! ------------------------------------------------------------------------
     ! Reset other module-level variables to some reasonable default, to ensure that they
     ! don't carry over any state from one unit test to the next.
@@ -1901,9 +2067,21 @@ contains
     ! !DESCRIPTION:
     ! Sets the current date - i.e., the date at the end of the time step
     !
+    ! This is done in a way that mimics what would happen if the clock advanced from the
+    ! previous time step to the specified time (so, in particular, sets the previous time
+    ! as if that's what happened).
+    !
+    ! Note that, because of the method used to do this setting, it is an error to try to
+    ! call this with the earliest possible time (yr,mon,day,tod = 1,1,1,0): instead, it
+    ! needs to be called with a time at least one time step later.
+    !
+    ! Also note that an unavoidable side-effect of this method is that the time step count
+    ! is incremented by 1.
+    !
     ! *** Should only be used in unit tests!!! ***
     !
     ! !USES:
+    use ESMF    , only : ESMF_ClockSet, ESMF_ClockAdvance
     !
     ! !ARGUMENTS:
     integer, intent(in) :: yr  ! year
@@ -1912,18 +2090,45 @@ contains
     integer, intent(in) :: tod ! time of day (seconds past 0Z)
     !
     ! !LOCAL VARIABLES:
-    type(ESMF_Time) :: my_time ! ESMF Time corresponding to the inputs
+    type(ESMF_Time) :: input_time ! ESMF Time corresponding to the inputs
+    type(ESMF_TimeInterval) :: interval_dtime
+    type(ESMF_Time) :: input_time_minus_dtime
     integer :: rc ! return code
 
     character(len=*), parameter :: sub = 'for_test_set_curr_date'
     !-----------------------------------------------------------------------
     
-    call ESMF_TimeSet(my_time, yy=yr, mm=mon, dd=day, s=tod, &
+    ! Rather than simply setting the clock to the specified date, we instead set it to one
+    ! time step before the specified date, then advance the clock by a time step. This is
+    ! needed so that the clock's previous time is set as if we reached the specified time
+    ! through a typical one-time-step advance of the clock, rather than via an arbitrary
+    ! jump.
+
+    ! Because of this method of setting the clock, though, it is an error to call this
+    ! with yr,mon,day,tod = 1,1,1,0; catch that common error here and give a meaningful
+    ! error message.
+    if (yr == 1 .and. mon == 1 .and. day == 1 .and. tod == 0) then
+       call shr_sys_abort(sub//': need to use a time later than yr,mon,day,tod = 1,1,1,0')
+    end if
+
+    call ESMF_TimeSet(input_time, yy=yr, mm=mon, dd=day, s=tod, &
          calendar=tm_cal, rc=rc)
     call chkrc(rc, sub//': error return from ESMF_TimeSet')
+
+    call ESMF_TimeIntervalSet(interval_dtime, s=dtime, rc=rc)
+    call chkrc(rc, sub//': error return from ESMF_TimeIntervalSet')
+
+    input_time_minus_dtime = input_time - interval_dtime
     
-    call ESMF_ClockSet(tm_clock, CurrTime=my_time, rc=rc)
+    call ESMF_ClockSet(tm_clock, CurrTime=input_time_minus_dtime, rc=rc)
     call chkrc(rc, sub//': error return from ESMF_ClockSet')
+
+    ! Note that this ClockAdvance call increments the time step count; this seems like an
+    ! unavoidable side effect of this technique of starting with an earlier time and
+    ! advancing the clock (which we do in order to get the clock's previous time set
+    ! correctly).
+    call ESMF_ClockAdvance( tm_clock, rc=rc )
+    call chkrc(rc, sub//': error return from ESMF_ClockAdvance')
 
   end subroutine for_test_set_curr_date
 

@@ -6,17 +6,20 @@ module SoilBiogeochemNStateUpdate1Mod
   !
   ! !USES:
   use shr_kind_mod                       , only: r8 => shr_kind_r8
-  use clm_time_manager                   , only : get_step_size
-  use clm_varpar                         , only : nlevdecomp, ndecomp_pools, ndecomp_cascade_transitions
-  use clm_varpar                         , only : i_met_lit, i_cel_lit, i_lig_lit, i_cwd
-  use clm_varctl                         , only : iulog, use_nitrif_denitrif, use_crop
+  use clm_time_manager                   , only : get_step_size_real
+  use clm_varpar                         , only : nlevdecomp, ndecomp_cascade_transitions
+  use clm_varctl                         , only : iulog, use_nitrif_denitrif
+  use clm_varctl                         , only : use_crop, use_fan
   use clm_varcon                         , only : nitrif_n2o_loss_frac, dzsoi_decomp
+  use SoilBiogeochemDecompCascadeConType , only : use_soil_matrixcn
   use SoilBiogeochemStateType            , only : soilbiogeochem_state_type
   use SoilBiogeochemNitrogenStateType    , only : soilbiogeochem_nitrogenstate_type
   use SoilBiogeochemNitrogenfluxType     , only : soilbiogeochem_nitrogenflux_type
   use SoilBiogeochemDecompCascadeConType , only : decomp_cascade_con
   use CNSharedParamsMod                  , only : use_fun
   use ColumnType                         , only : col 
+  use abortutils                         , only : endrun
+  use Fan3Mod                            , only : use_upward_diffusion
   !
   implicit none
   private
@@ -28,7 +31,7 @@ module SoilBiogeochemNStateUpdate1Mod
 contains
 
   !-----------------------------------------------------------------------
-  subroutine SoilBiogeochemNStateUpdate1(num_soilc, filter_soilc,  &
+  subroutine SoilBiogeochemNStateUpdate1(num_bgc_soilc, filter_bgc_soilc,  &
        soilbiogeochem_state_inst, soilbiogeochem_nitrogenflux_inst, soilbiogeochem_nitrogenstate_inst)
     !
     ! !DESCRIPTION:
@@ -36,16 +39,18 @@ contains
     ! variables (except for gap-phase mortality and fire fluxes)
     !
     ! !ARGUMENTS:
-    integer                                 , intent(in)    :: num_soilc       ! number of soil columns in filter
-    integer                                 , intent(in)    :: filter_soilc(:) ! filter for soil columns
+    integer                                 , intent(in)    :: num_bgc_soilc       ! number of soil columns in filter
+    integer                                 , intent(in)    :: filter_bgc_soilc(:) ! filter for soil columns
     type(soilbiogeochem_state_type)         , intent(in)    :: soilbiogeochem_state_inst
     type(soilbiogeochem_nitrogenflux_type)  , intent(inout) :: soilbiogeochem_nitrogenflux_inst
     type(soilbiogeochem_nitrogenstate_type) , intent(inout) :: soilbiogeochem_nitrogenstate_inst
     !
     ! !LOCAL VARIABLES:
     integer :: c,p,j,l,k ! indices
-    integer :: fp,fc     ! lake filter indices
+    integer :: fc        ! lake filter indices
     real(r8):: dt        ! radiation time step (seconds)
+    real(r8):: nh4_totn_term
+    real(r8):: profile_term(nlevdecomp)
 
     !-----------------------------------------------------------------------
 
@@ -61,11 +66,11 @@ contains
          )
 
       ! set time steps
-      dt = real( get_step_size(), r8 )
+      dt = get_step_size_real()
 
       do j = 1, nlevdecomp
-         do fc = 1,num_soilc
-            c = filter_soilc(fc)
+         do fc = 1,num_bgc_soilc
+            c = filter_bgc_soilc(fc)
             if(use_fun)then !RF in FUN logic, the fixed N goes straight into the plant, and not into the SMINN pool. 
  	               ! N deposition and fixation (put all into NH4 pool)
 	               ns%smin_nh4_vr_col(c,j) = ns%smin_nh4_vr_col(c,j) + nf%ndep_to_sminn_col(c)*dt * ndep_prof(c,j)
@@ -95,35 +100,70 @@ contains
          do j = 1, nlevdecomp
 
             ! column loop
-            do fc = 1,num_soilc
-               c = filter_soilc(fc)
+            do fc = 1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                if (.not. use_nitrif_denitrif) then
 
                   ! N deposition and fixation
                   ns%sminn_vr_col(c,j) = ns%sminn_vr_col(c,j) &
-                       + nf%fert_to_sminn_col(c)*dt * ndep_prof(c,j)
+                       + nf%fert_to_sminn_col(c)*dt * ndep_prof(c,j) 
+                  if (use_fan) then
+                     ns%sminn_vr_col(c,j) = ns%sminn_vr_col(c,j) &
+                     + nf%nitrate_n_to_sminn_col(c)*dt * ndep_prof(c,j)
+                  end if 
                   ns%sminn_vr_col(c,j) = ns%sminn_vr_col(c,j) &
                        + nf%soyfixn_to_sminn_col(c)*dt * nfixation_prof(c,j)
-
                else
 
-                  ! N deposition and fixation (put all into NH4 pool)
+                  ! N deposition and fixation 
                   ns%smin_nh4_vr_col(c,j) = ns%smin_nh4_vr_col(c,j) &
                        + nf%fert_to_sminn_col(c)*dt * ndep_prof(c,j)
+                  if (use_fan) then
+                      ns%smin_no3_vr_col(c,j) = ns%smin_no3_vr_col(c,j) &
+                      + nf%nitrate_n_to_sminn_col(c)*dt * ndep_prof(c,j)
+                  end if 
                   ns%smin_nh4_vr_col(c,j) = ns%smin_nh4_vr_col(c,j) &
                        + nf%soyfixn_to_sminn_col(c)*dt * nfixation_prof(c,j)
-
                end if
             end do
          end do
       end if
 
+      ! Upward of NH4+ diffusion to FAN!! 
+      if (use_fan .and. use_nitrif_denitrif .and. use_upward_diffusion) then
+         do fc = 1, num_bgc_soilc
+            c = filter_bgc_soilc(fc)
+            ! nh4 vertial pool is in gN/m3 per layer -> gN/m2 column
+             nh4_totn_term = 0.0_r8
+             do j =1, nlevdecomp
+                nh4_totn_term = nh4_totn_term + ns%smin_nh4_vr_col(c, j) * dzsoi_decomp(j)
+             end do
+             profile_term = ns%smin_nh4_vr_col(c, 1:)/nh4_totn_term
+
+             nh4_totn_term = nh4_totn_term - nf%nh4_upward_diffusion_col(c)*dt
+            
+             if (nh4_totn_term < 0.0_r8) then 
+                 write(iulog,*) 'c:', c
+                 write(iulog,*) 'total column pools before', nh4_totn_term + nf%nh4_upward_diffusion_col(c)*dt
+                 write(iulog,*) 'total column pools after:', nh4_totn_term  
+                 write(iulog,*) 'diffusion, dt:', nf%nh4_upward_diffusion_col(c), dt
+                 call endrun('Stop from (NStateUpdate mod) : upward diffusion > pools !!')
+             else
+                 do j = 1, nlevdecomp
+                    ns%smin_nh4_vr_col(c,j) = nh4_totn_term *profile_term(j) 
+                 end do
+             end if
+         end do
+      end if
+      
       ! decomposition fluxes
+      ! TODO slevis: improve indentation
+   if (.not. use_soil_matrixcn) then
       do k = 1, ndecomp_cascade_transitions
          do j = 1, nlevdecomp
             ! column loop
-            do fc = 1,num_soilc
-               c = filter_soilc(fc)
+            do fc = 1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
 
                nf%decomp_npools_sourcesink_col(c,j,cascade_donor_pool(k)) = &
                     nf%decomp_npools_sourcesink_col(c,j,cascade_donor_pool(k)) - &
@@ -131,12 +171,14 @@ contains
             end do
          end do
       end do
+
+
       do k = 1, ndecomp_cascade_transitions
          if ( cascade_receiver_pool(k) /= 0 ) then  ! skip terminal transitions
             do j = 1, nlevdecomp
                ! column loop
-               do fc = 1,num_soilc
-                  c = filter_soilc(fc)
+               do fc = 1,num_bgc_soilc
+                  c = filter_bgc_soilc(fc)
 
                   nf%decomp_npools_sourcesink_col(c,j,cascade_receiver_pool(k)) = &
                        nf%decomp_npools_sourcesink_col(c,j,cascade_receiver_pool(k)) + &
@@ -147,8 +189,8 @@ contains
          else  ! terminal transitions
             do j = 1, nlevdecomp
                ! column loop
-               do fc = 1,num_soilc
-                  c = filter_soilc(fc)
+               do fc = 1,num_bgc_soilc
+                  c = filter_bgc_soilc(fc)
                   nf%decomp_npools_sourcesink_col(c,j,cascade_donor_pool(k)) = &
                        nf%decomp_npools_sourcesink_col(c,j,cascade_donor_pool(k)) - &
                        nf%decomp_cascade_sminn_flux_vr_col(c,j,k) * dt
@@ -156,6 +198,7 @@ contains
             end do
          end if
       end do
+   end if  ! 
 
       if (.not. use_nitrif_denitrif) then
 
@@ -168,8 +211,8 @@ contains
             if ( cascade_receiver_pool(k) /= 0 ) then  ! skip terminal transitions
                do j = 1, nlevdecomp
                   ! column loop
-                  do fc = 1,num_soilc
-                     c = filter_soilc(fc)
+                  do fc = 1,num_bgc_soilc
+                     c = filter_bgc_soilc(fc)
                      ns%sminn_vr_col(c,j)  = ns%sminn_vr_col(c,j) - &
                           (nf%sminn_to_denit_decomp_cascade_vr_col(c,j,k) + &
                           nf%decomp_cascade_sminn_flux_vr_col(c,j,k))* dt
@@ -178,8 +221,8 @@ contains
             else
                do j = 1, nlevdecomp
                   ! column loop
-                  do fc = 1,num_soilc
-                     c = filter_soilc(fc)
+                  do fc = 1,num_bgc_soilc
+                     c = filter_bgc_soilc(fc)
                      ns%sminn_vr_col(c,j)  = ns%sminn_vr_col(c,j) - &
                           nf%sminn_to_denit_decomp_cascade_vr_col(c,j,k)* dt
 
@@ -193,8 +236,8 @@ contains
 
          do j = 1, nlevdecomp
             ! column loop
-            do fc = 1,num_soilc
-               c = filter_soilc(fc)
+            do fc = 1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                ! "bulk denitrification"
                ns%sminn_vr_col(c,j) = ns%sminn_vr_col(c,j) - nf%sminn_to_denit_excess_vr_col(c,j) * dt
 
@@ -217,8 +260,8 @@ contains
 
          do j = 1, nlevdecomp
             ! column loop
-            do fc = 1,num_soilc
-               c = filter_soilc(fc)
+            do fc = 1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
 
                ! mineralization fluxes (divert a fraction of this stream to nitrification flux, add the rest to NH4 pool)
                ns%smin_nh4_vr_col(c,j) = ns%smin_nh4_vr_col(c,j) + nf%gross_nmin_vr_col(c,j)*dt
@@ -244,13 +287,16 @@ contains
                ns%smin_nh4_vr_col(c,j) = ns%smin_nh4_vr_col(c,j) - nf%f_nit_vr_col(c,j) * dt
 
                ns%smin_no3_vr_col(c,j) = ns%smin_no3_vr_col(c,j) + nf%f_nit_vr_col(c,j) * dt &
-                    * (1._r8 - nitrif_n2o_loss_frac)
+                                         - (nf%f_nox_nit_vr_col(c,j) + nf%f_n2o_nit_vr_col(c,j) + nf%f_canopy_to_soil_vr_col(c,j)) * dt
 
                ! Account for denitrification fluxes
                ns%smin_no3_vr_col(c,j) = ns%smin_no3_vr_col(c,j) - nf%f_denit_vr_col(c,j) * dt
 
                ! flux that prevents N limitation (when Carbon_only is set; put all into NH4)
                ns%smin_nh4_vr_col(c,j) = ns%smin_nh4_vr_col(c,j) + nf%supplement_to_sminn_vr_col(c,j)*dt
+               
+               ! NOx captured by canopy is sent back to NH4+ pool
+               ns%smin_nh4_vr_col(c,j) = ns%smin_nh4_vr_col(c,j) + nf%f_canopy_to_soil_vr_col(c,j) * dt
 
                ! update diagnostic total
                ns%sminn_vr_col(c,j) = ns%smin_nh4_vr_col(c,j) + ns%smin_no3_vr_col(c,j)

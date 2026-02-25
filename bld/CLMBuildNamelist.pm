@@ -20,6 +20,7 @@
 # 2012-07-01  Kluzek           Add some common CESM namelist options
 # 2013-12     Andre            Refactor everything into subroutines
 # 2013-12     Muszala          Add Ecosystem Demography functionality
+# 2016-09-20  Oleson           Add ndep2 and ndep3 streams capability
 #--------------------------------------------------------------------------------------------
 
 package CLMBuildNamelist;
@@ -35,7 +36,7 @@ use File::Basename qw(dirname);
 use English;
 use Getopt::Long;
 use IO::File;
-use File::Glob ':glob';
+use File::Glob ':bsd_glob';
 
 #-------------------------------------------------------------------------------
 #
@@ -62,56 +63,60 @@ REQUIRED OPTIONS
      -cimeroot "directory"    Path to cime directory
      -config "filepath"       Read the given CLM configuration cache file.
                               Default: "config_cache.xml".
+     -configuration "cfg"     The overall configuration being used [ clm | nwp ]
+                                clm = Climate configuration
+                                nwp = Numerical Weather Prediction configuration
      -d "directory"           Directory where output namelist file will be written
                               Default: current working directory.
      -envxml_dir "directory"  Directory name of env_*.xml case files to read in.
                               (if read they allow user_nl_clm and CLM_BLDNML_OPTS to expand
                                variables [for example to use \$DIN_LOC_ROOT])
                               (default current directory)
-     -lnd_frac "domainfile"   Land fraction file (the input domain file)
+     -lnd_frac "domainfile"   Land fraction file (the input domain file) (only needed with --lilac option)
      -res "resolution"        Specify horizontal grid.  Use nlatxnlon for spectral grids;
                               dlatxdlon for fv grids (dlat and dlon are the grid cell size
                               in degrees for latitude and longitude respectively)
                               "-res list" to list valid resolutions.
                               (default: 0.9x1.25)
      -sim_year "year"         Year to simulate for input datasets
-                              (i.e. 1850, 2000, 1850-2000, 1850-2100)
+                              (i.e. PtVg, 1850, 2000, 2010, 1850-2000, 1850-2100)
                               "-sim_year list" to list valid simulation years
                               (default 2000)
+     -structure "structure"   The overall structure being used [ standard | fast ]
 OPTIONS
-     -bgc "value"             Build CLM with BGC package [ sp | cn | bgc | fates ]
+     -driver "value"          CESM driver type you will run with [ nuopc ]
+     -bgc "value"             Build CLM with BGC package [ sp | bgc | fates ]
                               (default is sp).
                                 CLM Biogeochemistry mode
                                 sp    = Satellite Phenology (SP)
                                     This toggles off the namelist variable: use_cn
-                                cn    = Carbon Nitrogen model (CN)
-                                        (or CLM45CN if phys=clm4_5/clm5_0)
-                                    This toggles on the namelist variable: use_cn
                                 bgc   = Carbon Nitrogen with methane, nitrification, vertical soil C,
-                                        CENTURY decomposition
-                                        (or CLM45BGC if phys=clm4_5/clm5_0)
-                                    This toggles on the namelist variables:
-                                          use_cn, use_lch4, use_nitrif_denitrif, use_vertsoilc, use_century_decomp
-                                fates = FATES/Ecosystem Demography with below ground BGC
-                                    This toggles on the namelist variables:
-                                          use_fates, use_vertsoilc, use_century_decomp
+                                        CENTURY or MIMICS decomposition
+				        This toggles on the namelist variables:
+                                          use_cn, use_lch4, use_nitrif_denitrif
+				fates = FATES/Ecosystem Demography with below ground BGC
+				        CENTURY or MIMICS decomposition
+                                        This toggles on the namelist variables:
+				        use_fates. use_lch4 and use_nitrif_denitrif are optional
+
                               (Only for CLM4.5/CLM5.0)
      -[no-]chk_res            Also check [do NOT check] to make sure the resolution and
                               land-mask is valid.
-     -clm_accelerated_spinup "on|off" Setup in a configuration to run as fast as possible for doing a throw-away
+     -clm_accelerated_spinup "on|sasu|off" Setup in a configuration to run as fast as possible for doing a throw-away
                               simulation in order to get the model to a spun-up state. So do things like
                               turn off expensive options and setup for a low level of history output.
 
                               If CLM4.5/CLM5.0 and bgc it also includes a prognostic Carbon model (cn or bgc)
                               , also by default turn on Accelerated Decomposition mode which
-                              is controlled by the namelist variable spinup_state.
+                              is controlled by the namelist variable spinup_state (when soil matrix CN is off).
 
-                              BGC Spinup for CLM4.5/5.0 Only (for CLM4.0 BGC spinup is controlled from configure)
-
-
-                              Turn on given spinup mode for BGC setting of CN
+                              Turn on given spinup mode for BGC setting of CN (soil matrix CN off)
                                   on : Turn on Accelerated Decomposition   (spinup_state = 1 or 2)
                                   off : run in normal mode                 (spinup_state = 0)
+
+                              To spinup using the CN soil matrix method use "sasu" SemiAnalytic Spin-Up (SASU)
+                                  sasu: Turn on matrix spinup               (spinup_matrixcn=T)
+                              Normal spinup sequence is: on, sasu, off
 
                               Default is set by clm_accelerated_spinup mode.
 
@@ -155,25 +160,39 @@ OPTIONS
                               This turns on the namelist variable: use_crop
      -csmdata "dir"           Root directory of CESM input data.
                               Can also be set by using the CSMDATA environment variable.
-     -drydep                  Produce a drydep_inparm namelist that will go into the
+     -drydep                  Produce a drydep_inparm namelist for testing that will go into the
                               "drv_flds_in" file for the driver to pass dry-deposition to the atm.
+                              This populates the namelist with valid drydep settings for testing.
                               Default: -no-drydep
+                              Note: Can always add drydep fields to user_nl_clm even with --no-drydep
                               (Note: buildnml copies the file for use by the driver)
      -dynamic_vegetation      Toggle for dynamic vegetation model. (default is off)
-                              (can ONLY be turned on when BGC type is 'cn' or 'bgc')
+                              (can ONLY be turned on when BGC type is 'bgc')
                               This turns on the namelist variable: use_cndv
-     -fire_emis               Produce a fire_emis_nl namelist that will go into the
+                              (Deprecated, this will be removed)
+     -fan "mode"              Set how and if FAN is run: atm|soil|full|on|off
+                              If "on", FAN is enabled but not connected to atmosphere or
+                              soil biogeochemistry. If "full", both connections are
+                              active. The soil and atmosphere coupling can be enabled
+                              selectively with the "soil" and "atm" modes.
+     -fire_emis               Produce a fire_emis_nl namelist for testing that will go into the
                               "drv_flds_in" file for the driver to pass fire emissions to the atm.
+                              This populates the namelist with valid fire-emiss settings for testing.
+                              Note: Can always add fire_emis fields to user_nl_clm even with --no-fire_emis
                               (Note: buildnml copies the file for use by the driver)
      -glc_nec <name>          Glacier number of elevation classes [0 | 3 | 5 | 10 | 36]
                               (default is 0) (standard option with land-ice model is 10)
+     -glc_use_antarctica      Set defaults appropriate for runs that include Antarctica
      -help [or -h]            Print usage to STDOUT.
-     -light_res <value>       Resolution of lightning dataset to use for CN fire (hcru or T62)
+     -light_res <value>       Resolution of lightning dataset to use for CN or FATES fire (360x720, 106x174, or 94x192)
+                              106x174 can only be used for NEON sites
+     -lilac                   If CTSM is being run through LILAC (normally not used)
+                              (LILAC is the Lightweight Infrastructure for Land-Atmosphere Coupling)
      -ignore_ic_date          Ignore the date on the initial condition files
                               when determining what input initial condition file to use.
      -ignore_ic_year          Ignore just the year part of the date on the initial condition files
                               when determining what input initial condition file to use.
-     -ignore_warnings         Allow build-namelist to continue, rather than stopping on 
+     -ignore_warnings         Allow build-namelist to continue, rather than stopping on
                               warnings
      -infile "filepath"       Specify a file (or list of files) containing namelists to
                               read values from.
@@ -189,26 +208,25 @@ OPTIONS
                                form \$CASEDIR/user_nl_clm/user_nl_clm_????)
      -inputdata "filepath"    Writes out a list containing pathnames for required input datasets in
                               file specified.
-     -irrig "value"           If .true. week surface datasets with irrigation turned on.  (only allowed for CLM4.0 physics)
-                              Default: .false.
-                              (for CLM4.5/CLM5.0 physics set the namelist flag irrigate=.true.)
-     -l_ncpl "LND_NCPL"       Number of CLM coupling time-steps in a day.
      -lnd_tuning_mode "value" Use the parameters tuned for the given configuration (CLM version and atmospheric forcing)
      -mask "landmask"         Type of land-mask (default, navy, gx3v5, gx1v5 etc.)
                               "-mask list" to list valid land masks.
      -namelist "namelist"     Specify namelist settings directly on the commandline by supplying
                               a string containing FORTRAN namelist syntax, e.g.,
                                  -namelist "&clm_inparm dt=1800 /"
-     -no-megan                DO NOT PRODUCE a megan_emis_nl namelist that will go into the
+     -no-megan                DO NOT PRODUCE a megan_emis_nl namelist for testing that will go into the
                               "drv_flds_in" file for the driver to pass VOCs to the atm.
                               MEGAN (Model of Emissions of Gases and Aerosols from Nature)
+                              This removes setting default values for testing MEGAN fields
+                              Note: Can always add megan fields to user_nl_clm even with --no-megan
                               (Note: buildnml copies the file for use by the driver)
      -[no-]note               Add note to output namelist  [do NOT add note] about the
                               arguments to build-namelist.
      -output_reals <file>     Output real parameters to the given output file.
-     -rcp "value"             Representative concentration pathway (rcp) to use for
+     -ssp_rcp "value"         Shared Socioeconomic Pathway (SSP) and
+                              Representative Concentration Pathway (RCP) combination to use for
                               future scenarios.
-                              "-rcp list" to list valid rcp settings.
+                              "-ssp_rcp list" to list valid ssp_rcp settings.
      -s                       Turns on silent mode - only fatal messages issued.
      -test                    Enable checking that input datasets exist on local filesystem.
      -use_case "case"         Specify a use case which will provide default values.
@@ -244,32 +262,36 @@ sub process_commandline {
   # Save the command line arguments to the script. NOTE: this must be
   # before GetOptions() is called because items are removed from from
   # the array!
-  $nl_flags->{'cmdline'} = "@ARGV";
+  $nl_flags->{'cmdline'} = "@ARGV\n";
 
   my %opts = ( cimeroot              => undef,
                config                => "config_cache.xml",
+               configuration         => undef,
                csmdata               => undef,
                clm_usr_name          => undef,
                co2_type              => undef,
                co2_ppmv              => undef,
                clm_demand            => "null",
+               driver                => "nuopc",
                help                  => 0,
                glc_nec               => "default",
+               glc_use_antarctica    => 0,
                light_res             => "default",
-               l_ncpl                => undef,
                lnd_tuning_mode       => "default",
                lnd_frac              => undef,
                dir                   => "$cwd",
-               rcp                   => "default",
+               ssp_rcp               => "default",
                sim_year              => "default",
+               structure             => undef,
                clm_accelerated_spinup=> "default",
                chk_res               => undef,
                note                  => undef,
                drydep                => 0,
+	       fan                   => "default",
+               lilac                 => 0,
                output_reals_filename => undef,
                fire_emis             => 0,
                megan                 => "default",
-               irrig                 => "default",
                res                   => "default",
                silent                => 0,
                ignore_warnings       => 0,
@@ -285,22 +307,26 @@ sub process_commandline {
 
   GetOptions(
              "cimeroot=s"                => \$opts{'cimeroot'},
+             "driver=s"                  => \$opts{'driver'},
              "clm_demand=s"              => \$opts{'clm_demand'},
              "co2_ppmv=f"                => \$opts{'co2_ppmv'},
              "co2_type=s"                => \$opts{'co2_type'},
              "config=s"                  => \$opts{'config'},
+             "configuration=s"           => \$opts{'configuration'},
              "csmdata=s"                 => \$opts{'csmdata'},
              "clm_usr_name=s"            => \$opts{'clm_usr_name'},
              "envxml_dir=s"              => \$opts{'envxml_dir'},
              "drydep!"                   => \$opts{'drydep'},
+             "fan=s"                     => \$opts{'fan'},
+             "lilac!"                    => \$opts{'lilac'},
              "fire_emis!"                => \$opts{'fire_emis'},
              "ignore_warnings!"          => \$opts{'ignore_warnings'},
              "chk_res!"                  => \$opts{'chk_res'},
              "note!"                     => \$opts{'note'},
              "megan!"                    => \$opts{'megan'},
              "glc_nec=i"                 => \$opts{'glc_nec'},
+             "glc_use_antarctica!"       => \$opts{'glc_use_antarctica'},
              "light_res=s"               => \$opts{'light_res'},
-             "irrig=s"                   => \$opts{'irrig'},
              "d:s"                       => \$opts{'dir'},
              "h|help"                    => \$opts{'help'},
              "ignore_ic_date"            => \$opts{'ignore_ic_date'},
@@ -308,14 +334,14 @@ sub process_commandline {
              "infile=s"                  => \$opts{'infile'},
              "lnd_frac=s"                => \$opts{'lnd_frac'},
              "lnd_tuning_mode=s"         => \$opts{'lnd_tuning_mode'},
-             "l_ncpl=i"                  => \$opts{'l_ncpl'},
              "inputdata=s"               => \$opts{'inputdata'},
              "mask=s"                    => \$opts{'mask'},
              "namelist=s"                => \$opts{'namelist'},
              "res=s"                     => \$opts{'res'},
-             "rcp=s"                     => \$opts{'rcp'},
+             "ssp_rcp=s"                 => \$opts{'ssp_rcp'},
              "s|silent"                  => \$opts{'silent'},
              "sim_year=s"                => \$opts{'sim_year'},
+             "structure=s"               => \$opts{'structure'},
              "output_reals=s"            => \$opts{'output_reals_filename'},
              "clm_accelerated_spinup=s"  => \$opts{'clm_accelerated_spinup'},
              "clm_start_type=s"          => \$opts{'clm_start_type'},
@@ -358,7 +384,7 @@ sub check_for_perl_utils {
     } else {
       die <<"EOF";
 ** Cannot find the root of the cime directory  enter it using the -cimeroot option
-   Did you run the checkout_externals scripts?
+   Did you run ./bin/git-fleximod update?
 EOF
     }
   }
@@ -427,7 +453,7 @@ sub read_configure_definition {
   if ( -f $opts->{'config'} ) {
     $configfile = $opts->{'config'};
   } else {
-    $configfile = "$cfgdir/config_files/config_definition.xml";
+    $configfile = "$cfgdir/config_files/config_definition_ctsm.xml";
   }
 
   # Check that configuration cache file exists.
@@ -444,14 +470,13 @@ sub read_configure_definition {
 #-----------------------------------------------------------------------------------------------
 
 sub read_namelist_definition {
-  my ($cfgdir, $opts, $nl_flags, $physv) = @_;
+  my ($cfgdir, $opts, $nl_flags) = @_;
 
   # The namelist definition file contains entries for all namelist
   # variables that can be output by build-namelist.
-  my $phys = $physv->as_filename( );
   my @nl_definition_files = ( "$cfgdir/namelist_files/namelist_definition_drv.xml",
                               "$cfgdir/namelist_files/namelist_definition_drv_flds.xml",
-                              "$cfgdir/namelist_files/namelist_definition_$phys.xml" );
+                              "$cfgdir/namelist_files/namelist_definition_ctsm.xml" );
   foreach my $nl_defin_file  ( @nl_definition_files ) {
     (-f "$nl_defin_file")  or  $log->fatal_error("Cannot find namelist definition file \"$nl_defin_file\"");
 
@@ -478,7 +503,7 @@ sub read_envxml_case_files {
   my %envxml = ();
   if ( defined($opts->{'envxml_dir'}) ) {
       (-d $opts->{'envxml_dir'})  or  $log->fatal_error( "envxml_dir is not a directory" );
-      my @files = glob( $opts->{'envxml_dir'}."/env_*xml" );
+      my @files = bsd_glob( $opts->{'envxml_dir'}."/env_*xml" );
       ($#files >= 0)              or  $log->fatal_error( "there are no env_*xml files in the envxml_dir" );
       foreach my $file (@files) {
           $log->verbose_message( "Open env.xml file: $file" );
@@ -503,15 +528,16 @@ sub read_envxml_case_files {
 #-----------------------------------------------------------------------------------------------
 
 sub read_namelist_defaults {
-  my ($cfgdir, $opts, $nl_flags, $cfg, $physv) = @_;
+  my ($cfgdir, $opts, $nl_flags, $cfg) = @_;
 
-  my $phys = $physv->as_filename( );
   # The namelist defaults file contains default values for all required namelist variables.
   my @nl_defaults_files = ( "$cfgdir/namelist_files/namelist_defaults_overall.xml",
-                            "$cfgdir/namelist_files/namelist_defaults_$phys.xml",
+                            "$cfgdir/namelist_files/namelist_defaults_ctsm.xml",
                             "$cfgdir/namelist_files/namelist_defaults_drv.xml",
                             "$cfgdir/namelist_files/namelist_defaults_fire_emis.xml",
-                            "$cfgdir/namelist_files/namelist_defaults_drydep.xml" );
+                            "$cfgdir/namelist_files/namelist_defaults_dust_emis.xml",
+                            "$cfgdir/namelist_files/namelist_defaults_drydep.xml",
+			    "$cfgdir/namelist_files/namelist_defaults_fan.xml" );
 
   # Add the location of the use case defaults files to the options hash
   $opts->{'use_case_dir'} = "$cfgdir/namelist_files/use_cases";
@@ -607,12 +633,12 @@ sub process_namelist_user_input {
   process_namelist_commandline_infile($opts, $definition, $nl, $envxml_ref);
 
   # Apply the commandline options and make sure the user didn't change it above
-  process_namelist_commandline_options($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv);
+  process_namelist_commandline_options($opts, $nl_flags, $definition, $defaults, $nl, $envxml_ref, $physv);
 
   # The last two process command line arguments for usr_name and use_case
   # They require that process_namelist_commandline_options was called before this
   process_namelist_commandline_clm_usr_name($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $envxml_ref);
-  process_namelist_commandline_use_case($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $envxml_ref, $physv);
+  process_namelist_commandline_use_case($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $envxml_ref);
 
   # Set the start_type by the command line setting for clm_start_type
   process_namelist_commandline_clm_start_type($opts, $nl_flags, $definition, $defaults, $nl);
@@ -626,31 +652,28 @@ sub process_namelist_commandline_options {
   #
   # First get the command-line specified overall values or their defaults
   # Obtain default values for the following build-namelist input arguments
-  # : res, mask, rcp, sim_year, sim_year_range, and clm_accelerated_spinup.
-  #
-  # NOTE: cfg only needs to be passed to functions that work with
-  # clm4_0 compile time functionality!
+  # : res, mask, ssp_rcp, sim_year, sim_year_range, and clm_accelerated_spinup.
 
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl, $envxml_ref, $physv) = @_;
 
   setup_cmdl_chk_res($opts, $defaults);
-  setup_cmdl_resolution($opts, $nl_flags, $definition, $defaults);
+  setup_cmdl_resolution($opts, $nl_flags, $definition, $defaults, $envxml_ref);
   setup_cmdl_mask($opts, $nl_flags, $definition, $defaults, $nl);
-  setup_cmdl_bgc($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv);
-  setup_cmdl_fire_light_res($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv);
-  setup_cmdl_spinup($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv);
-  setup_cmdl_crop($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv);
-  setup_cmdl_maxpft($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv);
+  setup_cmdl_configuration_and_structure($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_cmdl_bgc($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_cmdl_fire_light_res($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_cmdl_spinup($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_cmdl_crop($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_cmdl_maxpft($opts, $nl_flags, $definition, $defaults, $nl);
   setup_cmdl_glc_nec($opts, $nl_flags, $definition, $defaults, $nl);
-  setup_cmdl_irrigation($opts, $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_cmdl_rcp($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_cmdl_ssp_rcp($opts, $nl_flags, $definition, $defaults, $nl);
   setup_cmdl_simulation_year($opts, $nl_flags, $definition, $defaults, $nl);
-  setup_cmdl_dynamic_vegetation($opts, $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_cmdl_fates_mode($opts, $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_cmdl_vichydro($opts, $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_cmdl_run_type($opts, $nl_flags, $definition, $defaults, $nl);
-  setup_cmdl_output_reals($opts, $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_cmdl_dynamic_vegetation($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_cmdl_fates_mode($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_cmdl_vichydro($opts, $nl_flags, $definition, $defaults, $nl);
   setup_logic_lnd_tuning($opts, $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_cmdl_run_type($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_cmdl_output_reals($opts, $nl_flags, $definition, $defaults, $nl);
 }
 
 #-------------------------------------------------------------------------------
@@ -664,8 +687,20 @@ sub setup_cmdl_chk_res {
   }
 }
 
+#-------------------------------------------------------------------------------
+
+sub begins_with
+{
+    # Arguments: long-string, substring
+    # For an input long-string check if it starts with the substring
+    # For example, if a string like NEON_PRISM starts with NEON
+    return substr($_[0], 0, length($_[1])) eq $_[1];
+}
+
+#-------------------------------------------------------------------------------
+
 sub setup_cmdl_resolution {
-  my ($opts, $nl_flags, $definition, $defaults) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $envxml_ref) = @_;
 
   my $var = "res";
   my $val;
@@ -683,11 +718,32 @@ sub setup_cmdl_resolution {
     $val = &quote_string( $nl_flags->{'res'} );
     if (  ! $definition->is_valid_value( $var, $val ) ) {
       my @valid_values   = $definition->get_valid_values( $var );
-      if ( ! defined($opts->{'clm_usr_name'}) || $nl_flags->{'res'} ne $opts->{'clm_usr_name'} ) {
+      if ( $nl_flags->{'res'} ne "CLM_USRDAT" ) {
         $log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
       }
     }
   }
+  if ( $nl_flags->{'res'} eq "CLM_USRDAT" ) {
+    if ( ! defined($opts->{'clm_usr_name'}) ) {
+        $log->fatal_error("Resolution is CLM_USRDAT, but --clm_usr_name option is NOT set, and it is required for CLM_USRDAT resolutions");
+    }
+  }
+  #
+  # For NEON sites
+  #
+  $nl_flags->{'neon'} = ".false.";
+  $nl_flags->{'neonsite'} = "";
+  if ( $nl_flags->{'res'} eq "CLM_USRDAT" ) {
+    if ( begins_with($opts->{'clm_usr_name'}, "NEON") ) {
+       $nl_flags->{'neon'} = ".true.";
+       $nl_flags->{'neonsite'} = $envxml_ref->{'NEONSITE'};
+       $log->verbose_message( "This is a NEON site with NEONSITE = " . $nl_flags->{'neonsite'} );
+    }
+  }
+  if ( ! &value_is_true( $nl_flags->{'neon'} ) ) {
+    $log->verbose_message( "This is NOT a NEON site" );
+  }
+
 }
 
 #-------------------------------------------------------------------------------
@@ -724,15 +780,15 @@ sub setup_cmdl_fates_mode {
   #
   # call this at least after crop check is called
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my $val;
   my $var = "bgc_mode";
 
-  if ( $physv->as_long() == $physv->as_long("clm4_0") || $nl_flags->{'crop'} eq "on" ) {
+  if ( $nl_flags->{'crop'} eq "on" ) {
     if ( $nl_flags->{$var} eq "fates" ) {
-       # ED is not a clm4_0 option and should not be used with crop and not with clm4_0
-       $log->fatal_error("** Cannot turn fates mode on with crop or with clm4_0 physics." );
+       # FATES should not be used with crop
+       $log->fatal_error("** Cannot turn fates mode on with crop." );
     }
   } elsif ($nl_flags->{"bgc_mode"} eq "fates" && ! &value_is_true($nl_flags->{"use_fates"}) ) {
     $log->fatal_error("DEV_ERROR: internal logic error: bgc_mode = fates and use_fates = false.");
@@ -741,40 +797,33 @@ sub setup_cmdl_fates_mode {
 
     $var = "use_fates";
     if ( &value_is_true($nl_flags->{$var}) ) {
-      # This section is a place-holder to test for modules that are not allowed with ED
+      # This section is a place-holder to test for modules that are not allowed with FATES
       # the defaults which are set in the logic section of the namelist builder will
       # automatically set these correctly (well that is the assumption), but here we
       # want to set a catch to fail and warn users if they explicitly set incompatible user namelist
       # options
 
-#      my $var = "use_somevar";
-#      $val = $nl_flags->{$var};
-#      if ( defined($nl->get_value($var))  ) {
-#	  if ( &value_is_true($nl->get_value($var)) ) {
-#	      $log->fatal_error("$var was set to .true., which is incompatible when -bgc fates option is used.");
-#	  }
-#      }
+       my $var = "use_crop";
+       $val = $nl_flags->{$var};
+       if ( defined($nl->get_value($var))  ) {
+          if ( &value_is_true($nl->get_value($var)) ) {
+             $log->fatal_error("$var was set to .true., which is incompatible when -bgc fates option is used.");
+          }
+       }
 
-
-      # The following variables may be set by the user and are compatible with use_fates
-      # no need to set defaults, covered in a different routine
-      my @list  = (  "use_vertsoilc", "use_century_decomp", "use_lch4" );
-      foreach my $var ( @list ) {
-	  if ( defined($nl->get_value($var))  ) {
-	      $nl_flags->{$var} = $nl->get_value($var);
-	      $val = $nl_flags->{$var};
-	      my $group = $definition->get_group_name($var);
-	      $nl->set_variable_value($group, $var, $val);
-	      if (  ! $definition->is_valid_value( $var, $val ) ) {
-		  my @valid_values   = $definition->get_valid_values( $var );
-		  $log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
-	      }
-	  }
-      }
     } else {
        # dis-allow fates specific namelist items with non-fates runs
-       my @list  = (  "use_fates_spitfire", "use_fates_planthydro", "use_fates_ed_st3", "use_fates_ed_prescribed_phys", 
-                      "use_fates_inventory_init", "fates_inventory_ctrl_filename","use_fates_logging" );
+       my @list  = (  "fates_spitfire_mode", "use_fates_planthydro", "use_fates_ed_st3", "use_fates_ed_prescribed_phys",
+                      "use_fates_cohort_age_tracking","use_fates_inventory_init","use_fates_fixed_biogeog",
+                      "use_fates_nocomp","use_fates_sp","fates_inventory_ctrl_filename","fates_harvest_mode",
+                      "fates_parteh_mode","use_fates_tree_damage","fates_seeddisp_cadence","use_fates_luh","fluh_timeseries",
+                      "flandusepftdat","use_fates_potentialveg","use_fates_lupft","fates_history_dimlevel",
+                      "use_fates_daylength_factor", "fates_photosynth_acclimation", "fates_stomatal_model",
+                      "fates_stomatal_assimilation", "fates_leafresp_model", "fates_cstarvation_model",
+                      "fates_regeneration_model", "fates_hydro_solver", "fates_radiation_model", "fates_electron_transport_model"
+                   );
+
+       # dis-allow fates specific namelist items with non-fates runs
        foreach my $var ( @list ) {
           if ( defined($nl->get_value($var)) ) {
               $log->fatal_error("$var is being set, but can ONLY be set when -bgc fates option is used.\n");
@@ -785,10 +834,35 @@ sub setup_cmdl_fates_mode {
 }
 
 #-------------------------------------------------------------------------------
+sub setup_cmdl_configuration_and_structure {
+   # Error-check and set the 'configuration' and 'structure' namelist flags
+
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+   my $val;
+
+   my $var = "configuration";
+   $val = $opts->{$var};
+   if (defined($val) && ($val eq "clm" || $val eq "nwp")) {
+      $nl_flags->{$var} = $val;
+   } else {
+      $log->fatal_error("$var has a value (".$val.") that is NOT valid. Valid values are: clm, nwp.");
+   }
+
+   $var = "structure";
+   $val = $opts->{$var};
+   if (defined($val) && ($val eq "standard" || $val eq "fast")) {
+      $nl_flags->{$var} = $val;
+   } else {
+      $log->fatal_error("$var has a value (".$val.") that is NOT valid. Valid values are: standard, fast.");
+   }
+}
+
+#-------------------------------------------------------------------------------
 sub setup_cmdl_bgc {
   # BGC - alias for group of biogeochemistry related use_XXX namelists
 
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my $val;
   my $var = "bgc";
@@ -796,95 +870,156 @@ sub setup_cmdl_bgc {
   $val = $opts->{$var};
   $nl_flags->{'bgc_mode'} = $val;
 
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    if ( $nl_flags->{'bgc_mode'} ne "default" ) {
-      $log->fatal_error("-bgc option used with clm4_0 physics. -bgc can ONLY be used with clm4_5/clm5_0 physics");
-    }
-    $nl_flags->{'bgc_mode'} = $cfg->get($var);
-  } else {
-    my $var = "bgc_mode";
-    if ( $nl_flags->{$var} eq "default" ) {
-       $nl_flags->{$var} = $defaults->get_value($var);
-    }
-    my $group = $definition->get_group_name($var);
-    $nl->set_variable_value($group, $var, quote_string( $nl_flags->{$var} ) );
-    if (  ! $definition->is_valid_value( $var, quote_string( $nl_flags->{$var}) ) ) {
-      my @valid_values   = $definition->get_valid_values( $var );
-      $log->fatal_error("$var has a value (".$nl_flags->{$var}.") that is NOT valid. Valid values are: @valid_values");
-    }
-    $log->verbose_message("Using $nl_flags->{$var} for bgc.");
-
-    # now set the actual name list variables based on the bgc alias
-    if ($nl_flags->{$var} eq "cn" ) {
-      $nl_flags->{'use_cn'} = ".true.";
-      $nl_flags->{'use_fates'} = ".false.";
-    } elsif ($nl_flags->{$var} eq "bgc" ) {
-      $nl_flags->{'use_cn'} = ".true.";
-      $nl_flags->{'use_fates'} = ".false.";
-    } elsif ($nl_flags->{$var} eq "fates" ) {
-      $nl_flags->{'use_cn'} = ".false.";
-      $nl_flags->{'use_fates'} = ".true.";
-    } else {
-      $nl_flags->{'use_cn'} = ".false.";
-      $nl_flags->{'use_fates'} = ".false.";
-    }
-    if ( defined($nl->get_value("use_cn")) && ($nl_flags->{'use_cn'} ne $nl->get_value("use_cn")) ) {
-      $log->fatal_error("The namelist variable use_cn is inconsistent with the -bgc option");
-    }
-    if ( defined($nl->get_value("use_fates")) && ($nl_flags->{'use_fates'} ne $nl->get_value("use_fates")) ) {
-      $log->fatal_error("The namelist variable use_fates is inconsistent with the -bgc option");
-    }
-
-    {
-	# If the variable has already been set use it, if not set to the value defined by the bgc_mode
-	my @list  = (  "use_lch4", "use_nitrif_denitrif", "use_vertsoilc", "use_century_decomp" );
-	my $ndiff = 0;
-        my %settings = ( 'bgc_mode'=>$nl_flags->{'bgc_mode'} );
-	foreach my $var ( @list ) {
-            my $default_setting = $defaults->get_value($var, \%settings );
-	    if ( ! defined($nl->get_value($var))  ) {
-		$nl_flags->{$var} = $default_setting;
-	    } else {
-		if ( $nl->get_value($var) ne $default_setting ) {
-		    $ndiff += 1;
-		}
-		$nl_flags->{$var} = $nl->get_value($var);
-	    }
-	    $val = $nl_flags->{$var};
-	    my $group = $definition->get_group_name($var);
-	    $nl->set_variable_value($group, $var, $val);
-	    if (  ! $definition->is_valid_value( $var, $val ) ) {
-		my @valid_values   = $definition->get_valid_values( $var );
-		$log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
-	    }
-	}
-	# If all the variables are different report it as an error
-	if ( $ndiff == ($#list + 1) ) {
-	    $log->fatal_error("You are contradicting the -bgc setting with the namelist variables: @list" );
-	}
-    }
-
-    # Now set use_cn and use_fates
-    foreach $var ( "use_cn", "use_fates" ) {
-       $val = $nl_flags->{$var};
-       $group = $definition->get_group_name($var);
-       $nl->set_variable_value($group, $var, $val);
-       if (  ! $definition->is_valid_value( $var, $val ) ) {
-         my @valid_values   = $definition->get_valid_values( $var );
-         $log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
-       }
-    }
+  my $var = "bgc_mode";
+  if ( $nl_flags->{$var} eq "default" ) {
+     $nl_flags->{$var} = $defaults->get_value($var);
   }
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    my $var = "use_fun";
-    if ( ! defined($nl->get_value($var)) ) {
-       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
-                   'phys'=>$nl_flags->{'phys'}, 'use_cn'=>$nl_flags->{'use_cn'},
-                   'use_nitrif_denitrif'=>$nl_flags->{'use_nitrif_denitrif'} );
-    }
-    if ( (! &value_is_true($nl_flags->{'use_nitrif_denitrif'}) ) && &value_is_true($nl->get_value('use_fun')) ) {
-       $log->fatal_error("When FUN is on, use_nitrif_denitrif MUST also be on!");
-    }
+  my $group = $definition->get_group_name($var);
+  $nl->set_variable_value($group, $var, quote_string( $nl_flags->{$var} ) );
+  if (  ! $definition->is_valid_value( $var, quote_string( $nl_flags->{$var}) ) ) {
+     my @valid_values   = $definition->get_valid_values( $var );
+     $log->fatal_error("$var has a value (".$nl_flags->{$var}.") that is NOT valid. Valid values are: @valid_values");
+  }
+  $log->verbose_message("Using $nl_flags->{$var} for bgc.");
+
+  # now set the actual name list variables based on the bgc alias
+  if ($nl_flags->{$var} eq "bgc" ) {
+     $nl_flags->{'use_cn'} = ".true.";
+     $nl_flags->{'use_fates'} = ".false.";
+  } elsif ($nl_flags->{$var} eq "fates" ) {
+     $nl_flags->{'use_cn'} = ".false.";
+     $nl_flags->{'use_fates'} = ".true.";
+  } else {
+     $nl_flags->{'use_cn'} = ".false.";
+     $nl_flags->{'use_fates'} = ".false.";
+  }
+  if ( defined($nl->get_value("use_cn")) && ($nl_flags->{'use_cn'} ne $nl->get_value("use_cn")) ) {
+     $log->fatal_error("The namelist variable use_cn is inconsistent with the -bgc option");
+  }
+  if ( defined($nl->get_value("use_fates")) && ($nl_flags->{'use_fates'} ne $nl->get_value("use_fates")) ) {
+     $log->fatal_error("The namelist variable use_fates is inconsistent with the -bgc option");
+  }
+
+  # Now set use_cn and use_fates
+  foreach $var ( "use_cn", "use_fates" ) {
+     $val = $nl_flags->{$var};
+     $group = $definition->get_group_name($var);
+     $nl->set_variable_value($group, $var, $val);
+     if (  ! $definition->is_valid_value( $var, $val ) ) {
+        my @valid_values   = $definition->get_valid_values( $var );
+        $log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
+     }
+  }
+  #
+  # Set FATES-SP mode
+  #
+  if ( &value_is_true( $nl_flags->{'use_fates'} ) ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_fates_sp', 'use_fates'=>$nl_flags->{'use_fates'} );
+     if ( &value_is_true($nl->get_value('use_fates_sp')) ) {
+        $nl_flags->{'use_fates_sp'} = ".true.";
+     } else {
+        $nl_flags->{'use_fates_sp'} = ".false.";
+     }
+  } else {
+     $nl_flags->{'use_fates_sp'} = ".false.";
+  }
+  #
+  # Determine Soil decomposition method
+  #
+  my $var = "soil_decomp_method";
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+              'phys'=>$nl_flags->{'phys'}, 'use_cn'=>$nl_flags->{'use_cn'}, 'use_fates'=>$nl_flags->{'use_fates'},
+              'use_fates_sp'=>$nl_flags->{'use_fates_sp'} );
+  my $soil_decomp_method = remove_leading_and_trailing_quotes( $nl->get_value( $var ) );
+  $nl_flags->{$var} = $soil_decomp_method;
+
+  if (      &value_is_true($nl_flags->{'use_cn'}) ) {
+     if ( $soil_decomp_method eq "None" ) {
+        $log->fatal_error("$var must NOT be None if use_cn is on");
+     }
+  } elsif ( &value_is_true($nl_flags->{'use_fates'}) && (not &value_is_true($nl_flags->{'use_fates_sp'}))  )  {
+     if ( $soil_decomp_method eq "None" ) {
+        $log->fatal_error("$var must NOT be None if use_fates is on and use_fates_sp is not TRUE");
+     }
+  } elsif ( $soil_decomp_method ne "None" ) {
+     $log->fatal_error("$var must be None if use_cn and use_fates are off");
+  }
+  #
+  # Soil decomposition control variables, methane and Nitrification-Denitrification
+  #
+  my @list  = (  "use_lch4", "use_nitrif_denitrif" );
+  my %settings = ( 'bgc_mode'=>$nl_flags->{'bgc_mode'} );
+  foreach my $var ( @list ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+                 'phys'=>$nl_flags->{'phys'}, 'soil_decomp_method'=>$soil_decomp_method );
+     $nl_flags->{$var} = $nl->get_value($var);
+  }
+  if ( $soil_decomp_method eq "None" ) {
+     foreach my $var ( @list ) {
+        if ( &value_is_true($nl_flags->{$var}) ) {
+           $log->fatal_error("When soil_decomp_method is None $var can NOT be TRUE");
+        }
+     }
+  } else {
+     # nitrif_denitrif can only be .false. if fates is on
+     if ( (! &value_is_true($nl_flags->{'use_fates'})) && &value_is_true($nl_flags->{'use_cn'}) ) {
+        $var = "use_nitrif_denitrif";
+        if ( ! &value_is_true($nl_flags->{$var}) ) {
+           $log->warning("$var normally use_nitrif_denitrif should only be FALSE if FATES is on, it has NOT been validated for being off for BGC mode" );
+        }
+     }
+     # if MIMICS is on and use_fates = .true. then use_lch4 must = .true.
+     if ( (! &value_is_true($nl_flags->{'use_lch4'})) && &value_is_true($nl_flags->{'use_fates'}) ) {
+        if ( $soil_decomp_method eq "MIMICSWieder2015" ) {
+           $log->warning("If MIMICS is on and use_fates = .true. then use_lch4 must be .true. and currently it's not" );
+        }
+     }
+  }
+  #
+  # Set FUN for BGC
+  #
+  my $var = "use_fun";
+  if ( ! defined($nl->get_value($var)) ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+                 'phys'=>$nl_flags->{'phys'}, 'use_cn'=>$nl_flags->{'use_cn'},
+                 'use_nitrif_denitrif'=>$nl_flags->{'use_nitrif_denitrif'} );
+  }
+  if ( (! &value_is_true($nl_flags->{'use_cn'}) ) && &value_is_true($nl->get_value('use_fun')) ) {
+     $log->fatal_error("When FUN is on, use_cn MUST also be on!");
+  }
+  if ( (! &value_is_true($nl_flags->{'use_nitrif_denitrif'}) ) && &value_is_true($nl->get_value('use_fun')) ) {
+     $log->fatal_error("When FUN is on, use_nitrif_denitrif MUST also be on!");
+  }
+  #
+  # Make sure clm_accelerate_spinup is set correctly
+  #
+  $var = "clm_accelerated_spinup";
+  if ( $opts->{$var} ne "default" ) {
+    $val = $opts->{$var};
+  } else {
+    $val = $defaults->get_value($var);
+  }
+  $nl_flags->{$var} = $val;
+  # Set soil matrix (which is needed later for spinup)
+  $var = "use_soil_matrixcn";
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+              , 'use_fates'=>$nl_flags->{'use_fates'},
+              , 'soil_decomp_method'=>$nl_flags->{'soil_decomp_method'},
+              , 'phys'=>$nl_flags->{'phys'}, clm_accelerated_spinup=>$nl_flags->{'clm_accelerated_spinup'} );
+  if ( &value_is_true($nl->get_value($var)) ) {
+     $nl_flags->{$var} = ".true.";
+  } else {
+     $nl_flags->{$var} = ".false.";
+  }
+  if ( &value_is_true($nl->get_value($var)) && $nl_flags->{'soil_decomp_method'} ne "CENTURYKoven2013" ) {
+     $log->fatal_error("$var can only be on with CENTURYKoven2013 soil decomposition");
+  }
+
+  # Set use_nvmovement and check that it is not true at the same time as use_soil_matrixcn
+  $var = "use_nvmovement";
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
+  if ( &value_is_true($nl->get_value($var)) && &value_is_true($nl->get_value('use_soil_matrixcn')) ) {
+     $log->fatal_error("$var can only be on with use_soil_matrixcn = .false.");
   }
 } # end bgc
 
@@ -893,161 +1028,143 @@ sub setup_cmdl_bgc {
 sub setup_cmdl_fire_light_res {
   # light_res - alias for lightning resolution
 
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my $var = "light_res";
   my $val = $opts->{$var};
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    if ( $val !~ /default|none/ ) {
-      $log->fatal_error("-$var option used with clm4_0 physics. -$var can ONLY be used with clm4_5/clm5_0 physics");
-    }
+  if ( &value_is_true($nl->get_value('use_cn')) ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fire_method');
+  }
+  my $fire_method = remove_leading_and_trailing_quotes( $nl->get_value('fire_method') );
+  if ( $val eq "default" ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+                 'phys'=>$nl_flags->{'phys'}, 'use_cn'=>$nl_flags->{'use_cn'},
+                 'neon'=>$nl_flags->{'neon'},
+                 'fates_spitfire_mode'=>$nl->get_value('fates_spitfire_mode'),
+                 'use_fates'=>$nl_flags->{'use_fates'}, fire_method=>$fire_method );
+     $val              = remove_leading_and_trailing_quotes( $nl->get_value($var) );
+     $nl_flags->{$var} = $val;
   } else {
-    if ( $val eq "default" ) {
-       $nl_flags->{$var} = remove_leading_and_trailing_quotes($defaults->get_value($var));
-    } else {
-       my $fire_method = remove_leading_and_trailing_quotes( $nl->get_value('fire_method') );
-       if ( defined($fire_method) && $val ne "none" ) {
-         if ( $fire_method eq "nofire" ) {
+     if ( defined($fire_method) && $val ne "none" ) {
+        if ( $fire_method eq "nofire" ) {
            $log->fatal_error("-$var option used with fire_method='nofire'. -$var can ONLY be used without the nofire option");
+        }
+     }
+     my $stream_fldfilename_lightng = remove_leading_and_trailing_quotes( $nl->get_value('stream_fldfilename_lightng') );
+     if ( defined($stream_fldfilename_lightng) && $val ne "none" ) {
+        $log->fatal_error("-$var option used while also explicitly setting stream_fldfilename_lightng filename which is a contradiction. Use one or the other not both.");
+     }
+     if ( ! &value_is_true($nl->get_value('use_cn')) ) {
+        if ( &value_is_true($nl_flags->{'use_fates'}) ) {
+           if ( $nl->get_value('fates_spitfire_mode') < 2) {
+              if ( $val ne "none" ) {
+                  $log->fatal_error("-$var option used when FATES is on, but fates_spitfire_mode does NOT use lightning data");
+              }
+           } else {
+              if ( $val eq "none" ) {
+                 $log->fatal_error("-$var option is set to none, but FATES is on and fates_spitfire_mode requires lightning data");
+              }
+           }
+        } else {
+           $log->fatal_error("-$var option used when FATES off and CN is NOT on. -$var can only be used when BGC is set to bgc or fates");
+        }
+     } else {
+        if ( $val eq "none" and $fire_method ne "nofire" ) {
+           $log->fatal_error("-$var option is set to none, but CN is on (with bgc: cn or bgc) which is a contradiction");
+        }
+     }
+     $nl_flags->{$var} = $val;
+  }
+  # Check that NEON data is only used for NEON sites
+  if ( $val eq "106x174" ) {
+     if ( ! &value_is_true($nl_flags->{'neon'}) ) {
+         if ( defined($opts->{'clm_usr_name'}) ) {
+            $log->warning("The NEON lightning dataset does NOT cover the entire globe, make sure it covers the region for your grid");
+         } else {
+            $log->fatal_error("The NEON lightning dataset can NOT be used for global grids or regions or points outside of its area as it does NOT cover the entire globe.");
          }
-       }
-       my $stream_fldfilename_lightng = remove_leading_and_trailing_quotes( $nl->get_value('stream_fldfilename_lightng') );
-       if ( defined($stream_fldfilename_lightng) && $val ne "none" ) {
-          $log->fatal_error("-$var option used while also explicitly setting stream_fldfilename_lightng filename which is a contradiction. Use one or the other not both.");
-       }
-       if ( ! &value_is_true($nl->get_value('use_cn')) ) {
-          $log->fatal_error("-$var option used CN is NOT on. -$var can only be used when CN is on (with bgc: cn or bgc)");
-       }
-       if ( &value_is_true($nl->get_value('use_cn')) && $val eq "none" ) {
-          $log->fatal_error("-$var option is set to none, but CN is on (with bgc: cn or bgc) which is a contradiction");
-       }
-       $nl_flags->{$var} = $val;
-    }
-    my $group = $definition->get_group_name($var);
-    $nl->set_variable_value($group, $var, quote_string($nl_flags->{$var}) );
-    if (  ! $definition->is_valid_value( $var, $nl_flags->{$var}, 'noquotes'=>1 ) ) {
-      my @valid_values   = $definition->get_valid_values( $var );
-      $log->fatal_error("$var has a value (".$nl_flags->{$var}.") that is NOT valid. Valid values are: @valid_values");
-    }
-    $log->verbose_message("Using $nl_flags->{$var} for $var.");
-    #
-    # Set flag if cn-fires are on or not
-    #
-    $var = "cnfireson";
-    if ( $physv->as_long() >= $physv->as_long("clm4_5") && &value_is_true($nl->get_value('use_cn')) ) {
-       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fire_method');
-    }
-    my $fire_method = remove_leading_and_trailing_quotes( $nl->get_value('fire_method') );
-    if ( defined($fire_method) && ! &value_is_true($nl_flags->{'use_cn'}) ) {
-       $log->fatal_error("fire_method is being set even though bgc is NOT cn or bgc.");
-    }
-    if ( defined($fire_method) && $fire_method eq "nofire" ) {
-       $nl_flags->{$var} = ".false.";
-    } elsif ( &value_is_true($nl->get_value('use_cn')) ) {
-       $nl_flags->{$var} = ".true.";
-    } else {
-       $nl_flags->{$var} = ".false.";
-    }
+     }
+  }
+  # check for valid values...
+  my $group = $definition->get_group_name($var);
+  $nl->set_variable_value($group, $var, quote_string($nl_flags->{$var}) );
+  if (  ! $definition->is_valid_value( $var, $nl_flags->{$var}, 'noquotes'=>1 ) ) {
+    my @valid_values   = $definition->get_valid_values( $var );
+    $log->fatal_error("$var has a value (".$nl_flags->{$var}.") that is NOT valid. Valid values are: @valid_values");
+  }
+  $log->verbose_message("Using $nl_flags->{$var} for $var.");
+  #
+  # Set flag if cn-fires are on or not, only for BGC (not FATES)
+  #
+  $var = "cnfireson";
+  my $fire_method = remove_leading_and_trailing_quotes( $nl->get_value('fire_method') );
+  if ( defined($fire_method) && ! &value_is_true($nl_flags->{'use_cn'}) && ! &value_is_true($nl_flags->{'use_fates'}) ) {
+     $log->fatal_error("fire_method is being set while use_cn and use_fates are both false.");
+  }
+  if ( defined($fire_method) && $fire_method eq "nofire" ) {
+     $nl_flags->{$var} = ".false.";
+# } elsif ( &value_is_true($nl->get_value('use_cn')) || $nl_flags->{'fates_spitfire_mode'} > 1 ) {
+  } elsif ( &value_is_true($nl->get_value('use_cn')) || &value_is_true($nl->get_value('use_fates')) ) {
+     $nl_flags->{$var} = ".true.";
+  } else {
+     $nl_flags->{$var} = ".false.";
   }
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_cmdl_crop {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   $nl_flags->{'use_crop'} = ".false.";
   my $val;
   my $var = "crop";
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    $nl_flags->{'crop'} = $cfg->get($var);
-    if ( $nl_flags->{'crop'} eq "on" ) {
-      $nl_flags->{'use_crop'} = ".true.";
-    }
-  } else {
-    $val = $opts->{$var};
-    $nl_flags->{'crop'} = $val;
-    if ( $nl_flags->{'crop'} eq 1 ) {
-      $nl_flags->{'use_crop'} = ".true.";
-    }
-    if ( defined($nl->get_value("use_crop")) && ($nl_flags->{'use_crop'} ne $nl->get_value("use_crop")) ) {
-      $log->fatal_error("Namelist item use_crop contradicts the command-line option -crop, use the command line option");
-    }
-    if ( ($nl_flags->{'crop'} eq 1 ) && ($nl_flags->{'bgc_mode'} eq "sp") ) {
-      $log->fatal_error("** Cannot turn crop mode on mode bgc=sp\n" .
-                  "**\n" .
-                  "** Set the bgc mode to 'cn' or 'bgc' by the following means from highest to lowest precedence:\n" .
-                  "** * by the command-line options -bgc cn\n" .
-                  "** * by a default configuration file, specified by -defaults");
-    }
+  $val = $opts->{$var};
+  $nl_flags->{'crop'} = $val;
+  if ( $nl_flags->{'crop'} eq 1 ) {
+     $nl_flags->{'use_crop'} = ".true.";
+  }
+  if ( defined($nl->get_value("use_crop")) && ($nl_flags->{'use_crop'} ne $nl->get_value("use_crop")) ) {
+     $log->fatal_error("Namelist item use_crop contradicts the command-line option -crop, use the command line option");
+  }
+  if ( ($nl_flags->{'crop'} eq 1 ) && ($nl_flags->{'bgc_mode'} eq "sp") ) {
+     $log->fatal_error("** Cannot turn crop mode on mode bgc=sp\n" .
+                       "**\n" .
+                       "** Set the bgc mode to 'bgc' by the following means from highest to lowest precedence:\n" .
+                       "** * by the command-line options -bgc bgc\n" .
+                       "** * by a default configuration file, specified by -defaults");
+  }
 
-    $var = "use_crop";
-    $val = ".false.";
-    if ($nl_flags->{'crop'} eq 1) {
-      $val = ".true.";
-    }
-    my $group = $definition->get_group_name($var);
-    $nl->set_variable_value($group, $var, $val);
-    if (  ! $definition->is_valid_value( $var, $val ) ) {
-      my @valid_values   = $definition->get_valid_values( $var );
-      $log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
-    }
+  $var = "use_crop";
+  $val = ".false.";
+  if ($nl_flags->{'crop'} eq 1) {
+     $val = ".true.";
+  }
+  my $group = $definition->get_group_name($var);
+  $nl->set_variable_value($group, $var, $val);
+  if (  ! $definition->is_valid_value( $var, $val ) ) {
+     my @valid_values   = $definition->get_valid_values( $var );
+     $log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
   }
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_cmdl_maxpft {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my $val;
   my $var = "maxpft";
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    $nl_flags->{'maxpft'} = $cfg->get($var);
-    # NOTE: maxpatchpft sizes already checked for clm4_0 by configure.
+  my %maxpatchpft;
+  $maxpatchpft{'.true.'}   = 79;
+  $maxpatchpft{'.false.'} = 17;
+  if ( $opts->{$var} ne "default") {
+     $val = $opts->{$var};
   } else {
-    my %maxpatchpft;
-    $maxpatchpft{'.true.'}   = 79;
-    $maxpatchpft{'.false.'} = 17;
-    if ( $opts->{$var} ne "default") {
-      $val = $opts->{$var};
-    } else {
-      $val = $maxpatchpft{$nl_flags->{'use_crop'}};
-    }
-    $nl_flags->{'maxpft'} = $val;
-
-    if ( ($nl_flags->{'bgc_mode'} ne "sp") && ($nl_flags->{'maxpft'} != $maxpatchpft{$nl_flags->{'use_crop'}}) ) {
-      $log->fatal_error("** For CN or BGC mode you MUST set max patch PFT's to $maxpatchpft{$nl_flags->{'use_crop'}}\n" .
-                  "**\n" .
-                  "** When the crop model is on then it must be set to $maxpatchpft{'crop'} otherwise to $maxpatchpft{'nocrop'}\n" .
-                  "** Set the bgc mode, crop and maxpft by the following means from highest to lowest precedence:\n" .
-                  "** * by the command-line options -bgc, -crop and -maxpft\n" .
-                  "** * by a default configuration file, specified by -defaults\n" .
-                  "**");
-    }
-    if ( $nl_flags->{'maxpft'} > $maxpatchpft{$nl_flags->{'use_crop'}} ) {
-      $log->fatal_error("** Max patch PFT's can NOT exceed $maxpatchpft{$nl_flags->{'use_crop'}}\n" .
-                  "**\n" .
-                  "** Set maxpft by the following means from highest to lowest precedence:\n" .
-                  "** * by the command-line options -maxpft\n" .
-                  "** * by a default configuration file, specified by -defaults\n" .
-                  "**");
-    }
-    if ( $nl_flags->{'maxpft'} != $maxpatchpft{$nl_flags->{'use_crop'}} ) {
-      $log->warning("running with maxpft NOT equal to $maxpatchpft{$nl_flags->{'use_crop'}} is " .
-              "NOT validated / scientifically supported." );
-    }
-    $log->verbose_message("Using $nl_flags->{'maxpft'} for maxpft.");
-
-    $var = "maxpatch_pft";
-    $val = $nl_flags->{'maxpft'};
-    my $group = $definition->get_group_name($var);
-    $nl->set_variable_value($group, $var, $val);
-    if (  ! $definition->is_valid_value( $var, $val ) ) {
-      my @valid_values   = $definition->get_valid_values( $var );
-      $log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
-    }
+     $val = $maxpatchpft{$nl_flags->{'use_crop'}};
   }
+  $nl_flags->{'maxpft'} = $val;
+
 }
 
 #-------------------------------------------------------------------------------
@@ -1077,138 +1194,132 @@ sub setup_cmdl_glc_nec {
 
 #-------------------------------------------------------------------------------
 
-sub setup_cmdl_irrigation {
-  # Must be after setup_cmdl_crop
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
-
-  my $var   = "irrig";
-
-  if ( $opts->{$var} eq "default" ) {
-    my %settings;
-    $settings{'use_crop'} = $nl_flags->{'use_crop'};
-    $nl_flags->{$var} = $defaults->get_value($var, \%settings);
-  } else {
-    $nl_flags->{$var} = $opts->{$var};
-  }
-  my $val   = $nl_flags->{$var};
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    my $group = $definition->get_group_name($var);
-    $nl->set_variable_value($group, $var, $val);
-    if (  ! $definition->is_valid_value( $var, $val ) ) {
-      my @valid_values   = $definition->get_valid_values( $var );
-      $log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
-    }
-    $log->verbose_message("Irrigation $val");
-    if ( &value_is_true($nl_flags->{'irrig'}) && &value_is_true($nl_flags->{'use_crop'}) ) {
-      $log->fatal_error("You've turned on both irrigation and crop.\n" .
-                  "Irrigation is only applied to generic crop currently,\n" .
-                  "which negates it's practical usage.\n." .
-                  "We also have a known problem when both are on " .
-                  "(see bug 1326 in the components/clm/doc/KnownBugs file)\n" .
-                  "both irrigation and crop can NOT be on.");
-    }
-  } elsif ( $opts->{$var} ne "default" ) {
-    $log->fatal_error("The -irrig option can ONLY be used with clm4_0 physics");
-  }
-}
-
-#-------------------------------------------------------------------------------
-
-sub setup_cmdl_rcp {
-  # representative concentration pathway
+sub setup_cmdl_ssp_rcp {
+  # shared socioeconmic pathway and representative concentration pathway combination
   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my $val;
-  my $var = "rcp";
+  my $var = "ssp_rcp";
   if ( $opts->{$var} ne "default" ) {
     $val = $opts->{$var};
   } else {
-    $val = $defaults->get_value($var);
+    $val = remove_leading_and_trailing_quotes( $defaults->get_value($var) );
   }
-  $nl_flags->{'rcp'} = $val;
-  $opts->{'rcp'} = $nl_flags->{'rcp'};
+  $nl_flags->{'ssp_rcp'} = $val;
+  $opts->{'ssp_rcp'} = $nl_flags->{'ssp_rcp'};
   my $group = $definition->get_group_name($var);
-  $nl->set_variable_value($group, $var, $val);
-  if (  ! $definition->is_valid_value( $var, $val ) ) {
+  $nl->set_variable_value($group, $var, quote_string($val) );
+  if (  ! $definition->is_valid_value( $var, $val, 'noquotes'=>1 ) ) {
     my @valid_values   = $definition->get_valid_values( $var );
     $log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
   }
-  $log->verbose_message("CLM future scenario representative concentration is $nl_flags->{'rcp'}");
+  $log->verbose_message("CLM future scenario SSP-RCP combination is $nl_flags->{'ssp_rcp'}");
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_cmdl_spinup {
-  # CLM 4.0 --> BGC spinup mode controlled from "spinup" in configure
-  # CLM 4.5/5.0 --> BGC spinup mode controlled from "clm_accelerated_spinup" in build-namelist
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $physv) = @_;
+  # BGC spinup mode controlled from "clm_accelerated_spinup" in build-namelist
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my $val;
   my $var;
   $nl_flags->{'spinup'} = undef;
+  # clm_accelerated_spinup will already have been set in setup_cmdl_bgc
   $var = "clm_accelerated_spinup";
-  if ( $opts->{$var} ne "default" ) {
-    $val = $opts->{$var};
-  } else {
-    $val = $defaults->get_value($var);
-  }
-  $nl_flags->{$var} = $val;
+  $val = $nl_flags->{'clm_accelerated_spinup'};
   my $group = $definition->get_group_name($var);
   $nl->set_variable_value($group, $var, quote_string($val) );
   if (  ! $definition->is_valid_value( $var, $val , 'noquotes' => 1) ) {
     my @valid_values   = $definition->get_valid_values( $var );
     $log->fatal_error("$var has an invalid value ($val). Valid values are: @valid_values");
   }
+  if ( $nl_flags->{'clm_accelerated_spinup'} eq "sasu" ) {
+     if ( ! &value_is_true($nl_flags->{'use_cn'}) ) {
+        $log->fatal_error("If clm_accelerated_spinup is sasu, use_cn MUST be on" );
+     }
+     if ( ! &value_is_true($nl_flags->{'use_soil_matrixcn'}) ) {
+        $log->fatal_error("If clm_accelerated_spinup is sasu, use_soil_matrixcn MUST be on" );
+     }
+  }
   $log->verbose_message("CLM accelerated spinup mode is $val");
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    $nl_flags->{'spinup'} = $cfg->get('spinup');
-  } elsif ( $physv->as_long() >= $physv->as_long("clm4_5")) {
+  if ( &value_is_true($nl_flags->{'use_cn'}) ) {
     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition,
-                $defaults, $nl, "spinup_state", clm_accelerated_spinup=>$nl_flags->{$var},
-                use_cn=>$nl_flags->{'use_cn'}, use_fates=>$nl_flags->{'use_fates'} );
+                $defaults, $nl, "spinup_state", clm_accelerated_spinup=>$nl_flags->{'clm_accelerated_spinup'},
+                use_cn=>$nl_flags->{'use_cn'}, use_fates=>$nl_flags->{'use_fates'},
+                use_soil_matrixcn=>$nl_flags->{"use_soil_matrixcn"} );
     if ( $nl->get_value("spinup_state") ne 0 ) {
-      $nl_flags->{'bgc_spinup'} = "on";
-      if ( $nl_flags->{'bgc_mode'} eq "sp" ) {
-         $log->fatal_error("spinup_state is accelerated (=1 or 2) which is for a BGC mode of CN or BGC," .
-                     " but the BGC mode is Satellite Phenology, change one or the other");
-      }
-      if ( $nl_flags->{'clm_accelerated_spinup'} eq "off" ) {
-         $log->fatal_error("spinup_state is accelerated, but clm_accelerated_spinup is off, change one or the other");
-      }
+       $nl_flags->{'bgc_spinup'} = "on";
+       if ( &value_is_true($nl_flags->{'use_soil_matrixcn'}) ) {
+          $log->fatal_error("spinup_state is accelerated (=1 or 2), but use_soil_matrixcn is also true" .
+                            ", change one or the other");
+       }
+       if ( $nl_flags->{'clm_accelerated_spinup'} eq "off" ) {
+          $log->fatal_error("spinup_state is accelerated, but clm_accelerated_spinup is off, change one or the other");
+       }
     } else {
-      $nl_flags->{'bgc_spinup'} = "off";
-      $val = $defaults->get_value($var);
+       $nl_flags->{'bgc_spinup'} = "off";
     }
-    $nl_flags->{$var} = $val;
-    my $group = $definition->get_group_name($var);
-    $nl->set_variable_value($group, $var, quote_string($val) );
-    if (  ! $definition->is_valid_value( $var, $val , 'noquotes' => 1) ) {
-      my @valid_values   = $definition->get_valid_values( $var );
-      $log->fatal_error("$var has an invalid value ($val). Valid values are: @valid_values");
+    # For AD spinup mode by default reseed dead plants
+    if ( $nl_flags->{$var} ne "off" ) {
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition,
+                    $defaults, $nl, "reseed_dead_plants", clm_accelerated_spinup=>$nl_flags->{$var},
+                    use_cn=>$nl_flags->{'use_cn'} );
     }
-    if ( $nl_flags->{'bgc_spinup'} eq "on" && (not &value_is_true( $nl_flags->{'use_cn'} ))  && (not &value_is_true($nl_flags->{'use_fates'})) ) {
-      $log->fatal_error("$var can not be '$nl_flags->{'bgc_spinup'}' if neither CN nor ED is turned on (use_cn=$nl_flags->{'use_cn'}, use_fates=$nl_flags->{'use_fates'}).");
+  } else {
+    if ( defined($nl->get_value("spinup_state")) ) {
+       $log->fatal_error("spinup_state is accelerated (=1 or 2) which is for a BGC mode of CN or BGC," .
+                         " but the BGC mode is Satellite Phenology, change one or the other");
     }
-    if ( $nl->get_value("spinup_state") eq 0 && $nl_flags->{'bgc_spinup'} eq "on" ) {
-      $log->fatal_error("Namelist spinup_state contradicts the command line option bgc_spinup" );
-    }
-    if ( $nl->get_value("spinup_state") eq 1 && $nl_flags->{'bgc_spinup'} eq "off" ) {
-      $log->fatal_error("Namelist spinup_state contradicts the command line option bgc_spinup" );
-    }
+  }
+  $nl_flags->{$var} = $val;
+  if ( &value_is_true($nl_flags->{'use_soil_matrixcn'}) ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, "spinup_matrixcn",
+                 , 'use_fates'=>$nl_flags->{'use_fates'}, 'bgc_mode'=>$nl_flags->{'bgc_mode'}
+                 , 'phys'=>$nl_flags->{'phys'}, 'use_soil_matrixcn'=>$nl_flags->{'use_soil_matrixcn'},
+                 , clm_accelerated_spinup=>$nl_flags->{'clm_accelerated_spinup'} );
+     my $spinup;
+     if ( &value_is_true($nl->get_value("spinup_matrixcn") ) ) {
+        $spinup = ".true.";
+     } else {
+        $spinup = ".false.";
+     }
+     $nl_flags->{'spinup_matrixcn'} = $spinup;
+     if ( &value_is_true($nl_flags->{'spinup_matrixcn'}) ) {
+        $nl_flags->{'bgc_spinup'} = "on";
+        if ( $nl_flags->{'clm_accelerated_spinup'} eq "off" ) {
+           $log->fatal_error("matrix spinup (spinup_matrixcn) is True, but clm_accelerated_spinup is off, change one or the other");
+        }
+     } else {
+        $nl_flags->{'bgc_spinup'} = "off";
+     }
+  }
+  my $group = $definition->get_group_name($var);
+  $nl->set_variable_value($group, $var, quote_string($val) );
+  if (  ! $definition->is_valid_value( $var, $val , 'noquotes' => 1) ) {
+     my @valid_values   = $definition->get_valid_values( $var );
+     $log->fatal_error("$var has an invalid value ($val). Valid values are: @valid_values");
+  }
+  if ( $nl_flags->{'bgc_spinup'} eq "on" && (not &value_is_true( $nl_flags->{'use_cn'} ))  && (not &value_is_true($nl_flags->{'use_fates'})) ) {
+     $log->fatal_error("$var can not be '$nl_flags->{'bgc_spinup'}' if neither CN nor FATES is turned on (use_cn=$nl_flags->{'use_cn'}, use_fates=$nl_flags->{'use_fates'}).");
+  }
+  if ( ! &value_is_true($nl_flags->{'use_soil_matrixcn'}) ) {
+     if ( $nl->get_value("spinup_state") eq 0 && $nl_flags->{'bgc_spinup'} eq "on" ) {
+        $log->fatal_error("Namelist spinup_state contradicts the command line option bgc_spinup" );
+     }
+     if ( $nl->get_value("spinup_state") eq 1 && $nl_flags->{'bgc_spinup'} eq "off" ) {
+        $log->fatal_error("Namelist spinup_state contradicts the command line option bgc_spinup" );
+     }
   }
 
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    $val = $nl_flags->{'spinup'};
-  } else {
-    $val = $nl_flags->{'bgc_spinup'};
-  }
+  $val = $nl_flags->{'bgc_spinup'};
   $log->verbose_message("CLM CN bgc_spinup mode is $val");
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_cmdl_simulation_year {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $cfg) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my $val;
   my $var = "sim_year";
@@ -1219,19 +1330,19 @@ sub setup_cmdl_simulation_year {
   }
 
   $nl_flags->{'sim_year_range'} = $defaults->get_value("sim_year_range");
-  $nl_flags->{'sim_year'}       = $val;
+  $nl_flags->{'sim_year'}       = &remove_leading_and_trailing_quotes($val);
   if ( $val =~ /([0-9]+)-([0-9]+)/ ) {
     $nl_flags->{'sim_year'}       = $1;
     $nl_flags->{'sim_year_range'} = $val;
   }
   $val = $nl_flags->{'sim_year'};
   my $group = $definition->get_group_name($var);
-  $nl->set_variable_value($group, $var, $val );
+  $nl->set_variable_value($group, $var, "'$val'" );
   if (  ! $definition->is_valid_value( $var, $val, 'noquotes'=>1 ) ) {
     my @valid_values   = $definition->get_valid_values( $var );
     $log->fatal_error("$var of $val is NOT valid. Valid values are: @valid_values");
   }
-  $nl->set_variable_value($group, $var, $val );
+  $nl->set_variable_value($group, $var, "'$val'" );
   $log->verbose_message("CLM sim_year is $nl_flags->{'sim_year'}");
 
   $var = "sim_year_range";
@@ -1254,69 +1365,80 @@ sub setup_cmdl_simulation_year {
 
 sub setup_cmdl_run_type {
   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+  # Set the clm_start_type and the st_year, start year
+  # This MUST be done after lnd_tuning_mode is set
 
   my $val;
   my $var = "clm_start_type";
+  my $ic_date = $nl->get_value('start_ymd');
+  my $st_year;
+  if ( defined($ic_date) ) {
+     $st_year = int( $ic_date / 10000);
+  } else {
+    $st_year = $nl_flags->{'sim_year'};
+    $ic_date = $st_year *10000 + 101;
+    my $date = 'start_ymd';
+    my $group = $definition->get_group_name($date);
+    $nl->set_variable_value($group, $date, $ic_date );
+  }
+  my $set = undef;
   if (defined $opts->{$var}) {
-    if ($opts->{$var} eq "default" ) {
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 
-                  'use_cndv'=>$nl_flags->{'use_cndv'}, 'use_fates'=>$nl_flags->{'use_fates'} );
-    } else {
+    if ($opts->{$var} ne "default" ) {
+      $set = 1;
       my $group = $definition->get_group_name($var);
       $nl->set_variable_value($group, $var, quote_string( $opts->{$var} ) );
     }
-  } else {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 
-                  'use_cndv'=>$nl_flags->{'use_cndv'}, 'use_fates'=>$nl_flags->{'use_fates'} );
+  }
+  if ( ! defined $set ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+                 'use_cndv'=>$nl_flags->{'use_cndv'}, 'use_fates'=>$nl_flags->{'use_fates'},
+                 'sim_year'=>$st_year, 'sim_year_range'=>$nl_flags->{'sim_year_range'},
+                 'bgc_spinup'=>$nl_flags->{'bgc_spinup'}, 'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'} );
   }
   $nl_flags->{'clm_start_type'} = $nl->get_value($var);
+  $nl_flags->{'st_year'}        = $st_year;
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_cmdl_dynamic_vegetation {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my $val;
   my $var = "dynamic_vegetation";
   $val = $opts->{$var};
   $nl_flags->{'dynamic_vegetation'} = $val;
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    # not applicable
-    if ( $nl_flags->{'dynamic_vegetation'}eq 1) {
-       $log->fatal_error("** Turn dynamic_vegetation mode on with CLM_CONFIG_OPTS (-bgc cndv) for clm4_0 physics." );
-    }
-  } else {
-    if ( ($nl_flags->{'dynamic_vegetation'} eq 1 ) && ($nl_flags->{'bgc_mode'} eq "sp") ) {
-      $log->fatal_error("** Cannot turn dynamic_vegetation mode on with bgc=sp.\n" .
-                  "**\n" .
-                  "** Set the bgc mode to 'cn' or 'bgc' by the following means from highest to lowest precedence:" .
-                  "** * by the command-line options -bgc cn\n");
-    }
+  if ( ($nl_flags->{'dynamic_vegetation'} eq 1 ) && ($nl_flags->{'bgc_mode'} eq "sp") ) {
+     $log->fatal_error("** Cannot turn dynamic_vegetation mode on with bgc=sp.\n" .
+                       "**\n" .
+                       "** Set the bgc mode to 'bgc' by the following means from highest to lowest precedence:" .
+                       "** * by the command-line options -bgc bgc\n");
+  }
 
-    $var = "use_cndv";
-    $nl_flags->{$var} = ".false.";
-    if ($nl_flags->{'dynamic_vegetation'} eq 1) {
-      $val = ".true.";
-      $nl_flags->{$var} = $val;
-    }
-    if ( defined($nl->get_value($var)) && $nl->get_value($var) ne $val ) {
-      $log->fatal_error("$var is inconsistent with the commandline setting of -dynamic_vegetation");
-    }
-    if ( &value_is_true($nl_flags->{$var}) ) {
-      my $group = $definition->get_group_name($var);
-      $nl->set_variable_value($group, $var, $val);
-      if (  ! $definition->is_valid_value( $var, $val ) ) {
+  $var = "use_cndv";
+  $nl_flags->{$var} = ".false.";
+  if ($nl_flags->{'dynamic_vegetation'} eq 1) {
+     $val = ".true.";
+     $nl_flags->{$var} = $val;
+  }
+  if ( defined($nl->get_value($var)) && $nl->get_value($var) ne $val ) {
+     $log->fatal_error("$var is inconsistent with the commandline setting of -dynamic_vegetation");
+  }
+  if ( &value_is_true($nl_flags->{$var}) ) {
+     my $group = $definition->get_group_name($var);
+     $nl->set_variable_value($group, $var, $val);
+     if (  ! $definition->is_valid_value( $var, $val ) ) {
         my @valid_values   = $definition->get_valid_values( $var );
         $log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
-      }
-    }
+     }
+     $log->warning("The use_cndv=T option is deprecated. We do NOT recommend using it." .
+                   " It's known to have issues and it's not calibrated.");
   }
 }
 #-------------------------------------------------------------------------------
 
 sub setup_cmdl_output_reals {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my $var = "output_reals_filename";
   my $file = $opts->{$var};
@@ -1330,37 +1452,34 @@ sub setup_cmdl_output_reals {
 #-------------------------------------------------------------------------------
 
 sub setup_cmdl_vichydro {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my $val;
   my $var = "vichydro";
   $val = $opts->{$var};
   $nl_flags->{'vichydro'} = $val;
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    # not relevant in clm4_0
-    if ( $nl_flags->{'vichydro'}eq 1) {
-       $log->fatal_error("** Cannot turn vichydro on with clm4_0 physics." );
-    }
-  } else {
-    if ($nl_flags->{'vichydro'} eq 1) {
-      $log->verbose_message("Using VIC hydrology for runoff calculations.");
-    }
+  if ($nl_flags->{'vichydro'} eq 1) {
+     $log->verbose_message("Using VIC hydrology for runoff calculations.");
+  }
 
-    $var = "use_vichydro";
-    $val = $nl->get_value($var);
-    if ($nl_flags->{'vichydro'} eq 1) {
-      my $group = $definition->get_group_name($var);
-      my $set = ".true.";
-      if ( defined($val) && $set ne $val ) {
+  $var = "use_vichydro";
+  $val = $nl->get_value($var);
+  my $set = undef;
+  if ($nl_flags->{'vichydro'} eq 1) {
+     my $group = $definition->get_group_name($var);
+     $set = ".true.";
+     if ( defined($val) && $set ne $val ) {
         $log->fatal_error("$var contradicts the command-line -vichydro option" );
-      }
-      $nl->set_variable_value($group, $var, $set);
-      if ( ! $definition->is_valid_value($var, $val) ) {
+     }
+     $nl->set_variable_value($group, $var, $set);
+     if ( ! $definition->is_valid_value($var, $val) ) {
         my @valid_values   = $definition->get_valid_values( $var );
         $log->fatal_error("$var has a value ($val) that is NOT valid. Valid values are: @valid_values");
-      }
-    }
+     }
+  } else {
+     $set = ".false.";
   }
+  $nl_flags->{$var} = $set;
 }
 
 
@@ -1368,7 +1487,7 @@ sub setup_cmdl_vichydro {
 
 sub process_namelist_commandline_namelist {
   # Process the commandline '-namelist' arg.
-  my ($opts, $definition, $nl, $envxml_ref) = @_;
+  my ($opts, $definition, $nl, $envxml_ref, %settings) = @_;
 
   if (defined $opts->{'namelist'}) {
     # Parse commandline namelist
@@ -1389,6 +1508,32 @@ sub process_namelist_commandline_namelist {
   }
 }
 
+sub process_namelist_infile {
+   my ($definition, $nl, $envxml_ref, $infile, %settings) = @_;
+
+   # Make sure a valid file was found
+   if (    -f "$infile" ) {
+      # Otherwise abort as a valid file doesn't exist
+   } else {
+      $log->fatal_error("input namelist file does NOT exist $infile.\n $@");
+   }
+   # Parse namelist input from the next file
+   my $nl_infile = Build::Namelist->new($infile);
+
+   # Validate input namelist -- trap exceptions
+   my $nl_infile_valid;
+   eval { $nl_infile_valid = $definition->validate($nl_infile); };
+   if ($@) {
+      $log->fatal_error("Invalid namelist variable in '-infile' $infile.\n $@");
+   }
+   # Go through all variables and expand any XML env settings in them
+   expand_xml_variables_in_namelist( $nl_infile_valid, $envxml_ref );
+
+   # Merge input values into namelist.  Previously specified values have higher precedence
+   # and are not overwritten.
+   $nl->merge_nl($nl_infile_valid, %settings);
+}
+
 #-------------------------------------------------------------------------------
 
 sub process_namelist_commandline_infile {
@@ -1398,27 +1543,7 @@ sub process_namelist_commandline_infile {
   if (defined $opts->{'infile'}) {
     my @infiles = split( /,/, $opts->{'infile'} );
     foreach my $infile ( @infiles ) {
-      # Make sure a valid file was found
-      if (    -f "$infile" ) {
-        # Otherwise abort as a valid file doesn't exist
-      } else {
-        $log->fatal_error("input namelist file does NOT exist $infile.\n $@");
-      }
-      # Parse namelist input from the next file
-      my $nl_infile = Build::Namelist->new($infile);
-
-      # Validate input namelist -- trap exceptions
-      my $nl_infile_valid;
-      eval { $nl_infile_valid = $definition->validate($nl_infile); };
-      if ($@) {
-        $log->fatal_error("Invalid namelist variable in '-infile' $infile.\n $@");
-      }
-      # Go through all variables and expand any XML env settings in them
-      expand_xml_variables_in_namelist( $nl_infile_valid, $envxml_ref );
-
-      # Merge input values into namelist.  Previously specified values have higher precedence
-      # and are not overwritten.
-      $nl->merge_nl($nl_infile_valid);
+      process_namelist_infile( $definition, $nl, $envxml_ref, $infile );
     }
   }
 }
@@ -1442,7 +1567,7 @@ sub process_namelist_commandline_clm_usr_name {
     my %settings;
     $settings{'mask'}           = $nl_flags->{'mask'};
     $settings{'sim_year'}       = $nl_flags->{'sim_year'};
-    $settings{'rcp'}            = $nl_flags->{'rcp'};
+    $settings{'ssp_rcp'}        = $nl_flags->{'ssp_rcp'};
     $settings{'sim_year_range'} = $nl_flags->{'sim_year_range'};
     $settings{'clm_accelerated_spinup'} = $nl_flags->{'clm_accelerated_spinup'};
     $settings{'clm_usr_name'}   = $opts->{'clm_usr_name'};
@@ -1464,9 +1589,6 @@ sub process_namelist_commandline_clm_usr_name {
         $nvars++;
       }
     }
-    if ( $nvars == 0 ) {
-      $log->message("setting clm_usr_name -- but did NOT find any user datasets: $opts->{'clm_usr_name'}", $opts);
-    }
     # Go through all variables and expand any XML env settings in them
     expand_xml_variables_in_namelist( $nl_usrfile, $envxml_ref );
     # Merge input values into namelist.  Previously specified values have higher precedence
@@ -1479,7 +1601,7 @@ sub process_namelist_commandline_clm_usr_name {
 
 sub process_namelist_commandline_use_case {
   # Now process the -use_case arg.
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $envxml_ref, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $envxml_ref) = @_;
 
   if (defined $opts->{'use_case'}) {
 
@@ -1489,20 +1611,17 @@ sub process_namelist_commandline_use_case {
 
     my %settings;
     $settings{'res'}            = $nl_flags->{'res'};
-    $settings{'rcp'}            = $nl_flags->{'rcp'};
+    $settings{'ssp_rcp'}        = $nl_flags->{'ssp_rcp'};
     $settings{'mask'}           = $nl_flags->{'mask'};
     $settings{'sim_year'}       = $nl_flags->{'sim_year'};
     $settings{'sim_year_range'} = $nl_flags->{'sim_year_range'};
     $settings{'phys'}           = $nl_flags->{'phys'};
     $settings{'lnd_tuning_mode'}= $nl_flags->{'lnd_tuning_mode'};
-    if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-      $settings{'use_cn'}      = $nl_flags->{'use_cn'};
-      $settings{'use_cndv'}    = $nl_flags->{'use_cndv'};
-      $settings{'use_crop'}    = $nl_flags->{'use_crop'};
-      $settings{'cnfireson'}   = $nl_flags->{'cnfireson'};
-    } else {
-      $settings{'bgc'}         = $nl_flags->{'bgc_mode'};
-    }
+    $settings{'use_cn'}      = $nl_flags->{'use_cn'};
+    $settings{'use_cndv'}    = $nl_flags->{'use_cndv'};
+    $settings{'use_crop'}    = $nl_flags->{'use_crop'};
+    $settings{'cnfireson'}   = $nl_flags->{'cnfireson'};
+
     # Loop over the variables specified in the use case.
     # Add each one to the namelist.
     my @vars = $uc_defaults->get_variable_names();
@@ -1511,7 +1630,7 @@ sub process_namelist_commandline_use_case {
       my $val = $uc_defaults->get_value($var, \%settings );
 
       if ( defined($val) ) {
-        $log->message("CLM adding use_case $opts->{'use_case'} defaults for var '$var' with val '$val'");
+        $log->verbose_message("CLM adding use_case $opts->{'use_case'} defaults for var '$var' with val '$val'");
 
         add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl_usecase, $var, 'val'=>$val);
       }
@@ -1548,241 +1667,320 @@ sub process_namelist_commandline_clm_start_type {
 sub process_namelist_inline_logic {
   # Use the namelist default object to add default values for required
   # namelist variables that have not been previously set.
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $cfg, $envxml_ref, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl, $envxml_ref, $physv) = @_;
 
 
   ##############################
   # namelist group: clm_inparm #
   ##############################
-  setup_logic_site_specific($nl_flags, $definition, $nl, $physv);
+  setup_logic_site_specific($opts, $nl_flags, $definition, $defaults, $nl);
   setup_logic_lnd_frac($opts, $nl_flags, $definition, $defaults, $nl, $envxml_ref);
   setup_logic_co2_type($opts, $nl_flags, $definition, $defaults, $nl);
-  setup_logic_irrigate($opts, $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_irrigate($opts, $nl_flags, $definition, $defaults, $nl);
   setup_logic_start_type($opts, $nl_flags, $nl);
-  setup_logic_delta_time($opts, $nl_flags, $definition, $defaults, $nl);
   setup_logic_decomp_performance($opts,  $nl_flags, $definition, $defaults, $nl);
-  setup_logic_snow($opts, $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_glacier($opts, $nl_flags, $definition, $defaults, $nl,  $envxml_ref, $physv);
+  setup_logic_roughness_methods($opts, $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_snicar_methods($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_logic_snow($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_logic_glacier($opts, $nl_flags, $definition, $defaults, $nl,  $envxml_ref);
   setup_logic_dynamic_plant_nitrogen_alloc($opts, $nl_flags, $definition, $defaults, $nl, $physv);
   setup_logic_luna($opts, $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_hydrstress($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_dynamic_roots($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_params_file($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_create_crop_landunit($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_fertilizer($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_hillslope($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_logic_o3_veg_stress_method($opts, $nl_flags, $definition, $defaults, $nl,$physv);
+  setup_logic_hydrstress($opts,  $nl_flags, $definition, $defaults, $nl);
+  setup_logic_params_file($opts,  $nl_flags, $definition, $defaults, $nl);
+  setup_logic_create_crop_landunit($opts,  $nl_flags, $definition, $defaults, $nl);
+  setup_logic_subgrid($opts,  $nl_flags, $definition, $defaults, $nl);
+  setup_logic_fertilizer($opts,  $nl_flags, $definition, $defaults, $nl);
   setup_logic_grainproduct($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_soilstate($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_demand($opts, $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_surface_dataset($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_initial_conditions($opts, $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_dynamic_subgrid($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_spinup($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_supplemental_nitrogen($opts, $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_snowpack($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-  setup_logic_fates($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_fan($opts, $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_soilstate($opts,  $nl_flags, $definition, $defaults, $nl);
+  setup_logic_demand($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_logic_surface_dataset($opts,  $nl_flags, $definition, $defaults, $nl, $envxml_ref);
+  setup_logic_dynamic_subgrid($opts,  $nl_flags, $definition, $defaults, $nl);
+  setup_logic_exice($opts, $nl_flags, $definition, $defaults, $nl, $physv);
+  if ( remove_leading_and_trailing_quotes($nl_flags->{'clm_start_type'}) ne "branch" ) {
+    setup_logic_initial_conditions($opts, $nl_flags, $definition, $defaults, $nl, $physv);
+  }
+  setup_logic_cnmatrix($opts,  $nl_flags, $definition, $defaults, $nl, $envxml_ref);
+  setup_logic_spinup($opts,  $nl_flags, $definition, $defaults, $nl);
+  setup_logic_supplemental_nitrogen($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_logic_c_isotope($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_logic_snowpack($opts,  $nl_flags, $definition, $defaults, $nl);
+  setup_logic_fates($opts,  $nl_flags, $definition, $defaults, $nl);
+  setup_logic_z0param($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_logic_misc($opts, $nl_flags, $definition, $defaults, $nl);
 
   #########################################
   # namelist group: atm2lnd_inparm
   #########################################
-  setup_logic_atm_forcing($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_atm_forcing($opts,  $nl_flags, $definition, $defaults, $nl);
 
   #########################################
   # namelist group: lnd2atm_inparm
   #########################################
-  setup_logic_lnd2atm($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_lnd2atm($opts,  $nl_flags, $definition, $defaults, $nl);
 
   #########################################
   # namelist group: clm_humanindex_inparm #
   #########################################
-  setup_logic_humanindex($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_humanindex($opts,  $nl_flags, $definition, $defaults, $nl);
 
   #################################
   # namelist group: cnfire_inparm #
   #################################
-  setup_logic_cnfire($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_cnfire($opts,  $nl_flags, $definition, $defaults, $nl);
 
   ######################################
   # namelist group: cnprecision_inparm #
   ######################################
-  setup_logic_cnprec($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_cnprec($opts,  $nl_flags, $definition, $defaults, $nl);
 
   ###############################
   # namelist group: clmu_inparm #
   ###############################
-  setup_logic_urban($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_urban($opts,  $nl_flags, $definition, $defaults, $nl);
 
   ###############################
-  # namelist group: crop        #
+  # namelist group: crop_inparm #
   ###############################
-  setup_logic_crop($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_crop_inparm($opts,  $nl_flags, $definition, $defaults, $nl);
+
+  ###############################
+  # namelist group: tillage     #
+  ###############################
+  setup_logic_tillage($opts, $nl_flags, $definition, $defaults, $nl, $physv);
 
   ###############################
   # namelist group: ch4par_in   #
   ###############################
   setup_logic_methane($opts, $nl_flags, $definition, $defaults, $nl);
-  setup_logic_c_isotope($opts, $nl_flags, $definition, $defaults, $nl, $physv);
 
   ###############################
   # namelist group: ndepdyn_nml #
   ###############################
-  setup_logic_nitrogen_deposition($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_nitrogen_deposition($opts,  $nl_flags, $definition, $defaults, $nl);
+
+  ################################
+  # namelist group: fan_nml #
+  ################################
+  # setup_logic_fan_nml($opts, $nl_flags, $definition, $defaults, $nl, $physv);
 
   ##################################
   # namelist group: cnmresp_inparm #
   ##################################
-  setup_logic_cnmresp($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_cnmresp($opts,  $nl_flags, $definition, $defaults, $nl);
 
   #################################
   # namelist group: nitrif_inparm #
   #################################
   setup_logic_nitrif_params( $nl_flags, $definition, $defaults, $nl );
 
+  #############################################
+  # namelist group: mineral_nitrogen_dynamics #
+  #############################################
+  setup_logic_mineral_nitrogen_dynamics( $opts, $nl_flags, $definition, $defaults, $nl );
+
   ####################################
   # namelist group: photosyns_inparm #
   ####################################
-  setup_logic_photosyns($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_photosyns($opts,  $nl_flags, $definition, $defaults, $nl);
 
   #################################
   # namelist group: popd_streams  #
   #################################
-  setup_logic_popd_streams($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_popd_streams($opts,  $nl_flags, $definition, $defaults, $nl);
 
   ####################################
   # namelist group: urbantv_streams  #
   ####################################
-  setup_logic_urbantv_streams($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_urbantv_streams($opts,  $nl_flags, $definition, $defaults, $nl);
 
   ##################################
   # namelist group: light_streams  #
   ##################################
-  setup_logic_lightning_streams($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_lightning_streams($opts,  $nl_flags, $definition, $defaults, $nl);
 
-  #################################
-  # namelist group: drydep_inparm #
-  #################################
+  ############################################################################################
+  # namelist options for dust emissions
+  # NOTE: This MUST be done before other drv_flds_in settings (megan, drydep, fire_emis etc.)
+  ############################################################################################
+  setup_logic_dust_emis($opts, $nl_flags, $definition, $defaults, $nl, $envxml_ref);
+  setup_logic_prigent_roughness($opts, $nl_flags, $definition, $defaults, $nl);
+
+  #####################################
+  # namelist group: drydep_inparm     #
+  # NOTE: After setup_logic_dust_emis #
+  #####################################
   setup_logic_dry_deposition($opts, $nl_flags, $definition, $defaults, $nl);
 
-  #################################
-  # namelist group: fire_emis_nl  #
-  #################################
-  setup_logic_fire_emis($opts, $nl_flags, $definition, $defaults, $nl, $physv);
+  #####################################
+  # namelist group: fire_emis_nl      #
+  # NOTE: After setup_logic_dust_emis #
+  #####################################
+  setup_logic_fire_emis($opts, $nl_flags, $definition, $defaults, $nl);
 
-  #################################
-  # namelist group: megan_emis_nl #
-  #################################
+  #####################################
+  # namelist group: megan_emis_nl     #
+  # NOTE: After setup_logic_dust_emis #
+  #####################################
   setup_logic_megan($opts, $nl_flags, $definition, $defaults, $nl);
+  setup_logic_megan_opts($opts, $nl_flags, $definition, $defaults, $nl);
 
   ##################################
   # namelist group: lai_streams  #
   ##################################
-  setup_logic_lai_streams($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_lai_streams($opts,  $nl_flags, $definition, $defaults, $nl);
+
+  ##################################
+  # namelist group: cropcal_streams  #
+  ##################################
+  setup_logic_cropcal_streams($opts,  $nl_flags, $definition, $defaults, $nl);
+
+  ##########################################
+  # namelist group: soil_moisture_streams  #
+  ##########################################
+  setup_logic_soilm_streams($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
 
   ##################################
   # namelist group: bgc_shared
   ##################################
   setup_logic_bgc_shared($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
 
+  ##################################
+  # namelist group: cnphenology
+  ##################################
+  setup_logic_cnphenology($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+
   #############################################
   # namelist group: soilwater_movement_inparm #
   #############################################
-  setup_logic_soilwater_movement($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_soilwater_movement($opts,  $nl_flags, $definition, $defaults, $nl);
 
   #############################################
   # namelist group: rooting_profile_inparm    #
   #############################################
-  setup_logic_rooting_profile($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_rooting_profile($opts,  $nl_flags, $definition, $defaults, $nl);
 
-  #############################################
-  # namelist group: friction_velocity         #
-  #############################################
-  setup_logic_friction_vel($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-
-  ################################################
-  # namelist group: century_soilbgcdecompcascade #
-  ################################################
-  setup_logic_century_soilbgcdecompcascade($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
-
+  #############################
+  # namelist group: cngeneral #
+  #############################
+  setup_logic_cngeneral($opts,  $nl_flags, $definition, $defaults, $nl);
   ####################################
   # namelist group: cnvegcarbonstate #
   ####################################
-  setup_logic_cnvegcarbonstate($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_cnvegcarbonstate($opts,  $nl_flags, $definition, $defaults, $nl);
 
   #############################################
   # namelist group: soil_resis_inparm #
   #############################################
-  setup_logic_soil_resis($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_soil_resis($opts,  $nl_flags, $definition, $defaults, $nl);
 
   #############################################
   # namelist group: canopyfluxes_inparm #
   #############################################
-  setup_logic_canopyfluxes($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_canopyfluxes($opts,  $nl_flags, $definition, $defaults, $nl);
+
+  ##########################################################
+  # namelist group: friction_velocity (after canopyfluxes) #
+  ##########################################################
+  setup_logic_friction_vel($opts,  $nl_flags, $definition, $defaults, $nl);
 
   #############################################
   # namelist group: canopyhydrology_inparm #
   #############################################
-  setup_logic_canopyhydrology($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_canopyhydrology($opts,  $nl_flags, $definition, $defaults, $nl);
 
   #####################################
   # namelist group: clm_canopy_inparm #
   #####################################
-  setup_logic_canopy($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_canopy($opts,  $nl_flags, $definition, $defaults, $nl);
 
   ########################################
   # namelist group: soilhydrology_inparm #
   ########################################
-  setup_logic_hydrology_params($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_hydrology_params($opts,  $nl_flags, $definition, $defaults, $nl);
 
   #####################################
   # namelist group: irrigation_inparm #
   #####################################
-  setup_logic_irrigation_parameters($opts,  $nl_flags, $definition, $defaults, $nl, $physv);
+  setup_logic_irrigation_parameters($opts,  $nl_flags, $definition, $defaults, $nl);
+
+  ########################################
+  # namelist group: surfacealbedo_inparm #
+  ########################################
+  setup_logic_surfacealbedo($opts, $nl_flags, $definition, $defaults, $nl);
+
+  ########################################
+  # namelist group: water_tracers_inparm #
+  ########################################
+  setup_logic_water_tracers($opts, $nl_flags, $definition, $defaults, $nl);
 
   #######################################################################
   # namelist groups: clm_hydrology1_inparm and clm_soilhydrology_inparm #
   #######################################################################
-  setup_logic_hydrology_switches($nl, $physv);
+  setup_logic_hydrology_switches($opts, $nl_flags, $definition, $defaults, $nl);
 
+  #######################################################################
+  # namelist group: scf_swenson_lawrence_2012_inparm                    #
+  #######################################################################
+  setup_logic_scf_SwensonLawrence2012($opts, $nl_flags, $definition, $defaults, $nl);
+
+  #########################################
+  # namelist group: clm_initinterp_inparm #
+  #########################################
+  setup_logic_initinterp($opts, $nl_flags, $definition, $defaults, $nl);
+
+  #################################
+  # namelist group: exice_streams #
+  #################################
+  setup_logic_exice_streams($opts, $nl_flags, $definition, $defaults, $nl, $physv);
+
+  ##########################################
+  # namelist group: clm_temperature_inparm #
+  ##########################################
+  setup_logic_coldstart_temp($opts,$nl_flags, $definition, $defaults, $nl);
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_logic_site_specific {
   # site specific requirements
-  my ($nl_flags, $definition, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    # res check prevents polluting the namelist with an unnecessary
-    # false variable for every run
-    if ($nl_flags->{'res'} eq "1x1_vancouverCAN") {
-      my $var = "use_vancouver";
-      my $val = ".true.";
-      my $group = $definition->get_group_name($var);
-      $nl->set_variable_value($group, $var, $val);
-    }
+  # res check prevents polluting the namelist with an unnecessary
+  # false variable for every run
+  if ($nl_flags->{'res'} eq "1x1_vancouverCAN") {
+     my $var = "use_vancouver";
+     my $val = ".true.";
+     my $group = $definition->get_group_name($var);
+     $nl->set_variable_value($group, $var, $val);
   }
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    # res check prevents polluting the namelist with an unnecessary
-    # false variable for every run
-    if ($nl_flags->{'res'} eq "1x1_mexicocityMEX") {
-      my $var = "use_mexicocity";
-      my $val = ".true.";
-      my $group = $definition->get_group_name($var);
-      $nl->set_variable_value($group, $var, $val);
-    }
+  # res check prevents polluting the namelist with an unnecessary
+  # false variable for every run
+  if ($nl_flags->{'res'} eq "1x1_mexicocityMEX") {
+     my $var = "use_mexicocity";
+     my $val = ".true.";
+     my $group = $definition->get_group_name($var);
+     $nl->set_variable_value($group, $var, $val);
   }
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") && $nl_flags->{'res'} eq "1x1_smallvilleIA") {
+  my $res = $nl_flags->{'res'};
+  if ($res eq "1x1_smallvilleIA" or $res eq "1x1_cidadinhoBR") {
     if (! &value_is_true($nl_flags->{'use_cn'}) || ! &value_is_true($nl_flags->{'use_crop'})) {
-      $log->fatal_error("1x1_smallvilleIA grids must use a compset with CN and CROP turned on.");
+      $log->fatal_error("${res} grids must use a compset with CN and CROP turned on.");
     }
   }
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") && $nl_flags->{'res'} eq "1x1_numaIA") {
+  if ($nl_flags->{'res'} eq "1x1_numaIA") {
     if (! &value_is_true($nl_flags->{'use_cn'}) || ! &value_is_true($nl_flags->{'use_crop'})) {
       $log->fatal_error("1x1_numaIA grids must use a compset with CN and CROP turned on.");
     }
   }
+  #  Set compname
+  add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'compname',
+              'phys'=>$nl_flags->{'phys'} );
 }
 
 #-------------------------------------------------------------------------------
@@ -1819,21 +2017,43 @@ sub setup_logic_lnd_frac {
 
   my ($opts, $nl_flags, $definition, $defaults, $nl, $envxml_ref) = @_;
 
+  #
+  # fatmlndfrc is required for LILAC but uneeded for NUOPC
+  #
   my $var = "lnd_frac";
-  if ( defined($opts->{$var}) ) {
-    if ( defined($nl->get_value('fatmlndfrc')) ) {
-      $log->fatal_error("Can NOT set both -lnd_frac option (set via LND_DOMAIN_PATH/LND_DOMAIN_FILE " .
-                  "env variables) AND fatmlndfrac on namelist");
-    }
-    my $lnd_frac = SetupTools::expand_xml_var( $opts->{$var}, $envxml_ref);
-    add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fatmlndfrc','val'=>$lnd_frac );
-  }
+  if ( $opts->{'lilac'} ) {
+     if ( defined($opts->{$var}) ) {
+       if ( defined($nl->get_value('fatmlndfrc')) ) {
+         $log->fatal_error("Can NOT set both -lnd_frac option (set via LND_DOMAIN_PATH/LND_DOMAIN_FILE " .
+                     "env variables) AND fatmlndfrac on namelist");
+       }
+       if ( $opts->{$var} =~ /UNSET/ ) {
+          $log->fatal_error("-lnd_frac was set as UNSET in the CTSM build-namelist, it's required with the --lilac option");
+       }
+       my $lnd_frac = SetupTools::expand_xml_var( $opts->{$var}, $envxml_ref);
+       add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fatmlndfrc','val'=>$lnd_frac );
+     }
 
-  # Get the fraction file
-  if (defined $nl->get_value('fatmlndfrc')) {
-    # do nothing - use value provided by config_grid.xml and clm.cpl7.template
+     # Get the fraction file
+     if (defined $nl->get_value('fatmlndfrc')) {
+       # do nothing - use value provided by config_grid.xml and clm.cpl7.template
+     } else {
+       $log->fatal_error("fatmlndfrc was NOT sent into CLM build-namelist, it is required for the --lilac option.");
+     }
+  #
+  # For the NUOPC driver neither lnd_frac nor fatmlndfrc need to be set
+  #
+  } elsif ($opts->{'driver'} eq "nuopc" ) {
+     if ( defined($opts->{$var}) ) {
+       if ( $opts->{$var} !~ /UNSET/ ) {
+          $log->fatal_error("$var should NOT be set for the NUOPC driver as it is unused (only used by the --lilac option)" );
+       }
+     }
+     if ( defined($nl->get_value('fatmlndfrc')) ) {
+       $log->fatal_error("fatmlndfrac should NOT be set in the namelist for the NUOPC driver as it is unused" );
+     }
   } else {
-    $log->fatal_error("fatmlndfrc was NOT sent into CLM build-namelist.");
+       $log->fatal_error("Input --driver type of $opts->{'driver'} is an invalid option. Correct this in xml variable COMP_iINTERFACE in your case" );
   }
 }
 
@@ -1860,7 +2080,8 @@ sub setup_logic_co2_type {
       my $group = $definition->get_group_name($var);
       $nl->set_variable_value($group, $var, $opts->{$var});
     } else {
-      add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 'sim_year'=>$nl_flags->{'sim_year'} );
+      add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 'sim_year'=>$nl_flags->{'sim_year'},
+                  'ssp_rcp'=>$nl_flags->{'ssp_rcp'} );
     }
   }
 }
@@ -1868,12 +2089,18 @@ sub setup_logic_co2_type {
 #-------------------------------------------------------------------------------
 
 sub setup_logic_irrigate {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'irrigate',
-                'use_crop'=>$nl_flags->{'use_crop'}, 'use_cndv'=>$nl_flags->{'use_cndv'} );
-    $nl_flags->{'irrigate'} = lc($nl->get_value('irrigate'));
+  add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'irrigate',
+                'use_crop'=>$nl_flags->{'use_crop'}, 'use_cndv'=>$nl_flags->{'use_cndv'},
+                'sim_year'=>$nl_flags->{'sim_year'}, 'sim_year_range'=>$nl_flags->{'sim_year_range'}, );
+  if ( &value_is_true($nl->get_value('irrigate') ) ) {
+     $nl_flags->{'irrigate'} = ".true.";
+     if ( $nl_flags->{'sim_year'} eq "PtVg" ) {
+        $log->fatal_error("irrigate=TRUE does NOT make sense with the Potential Vegetation dataset, leave irrigate=FALSE");
+     }
+  } else {
+     $nl_flags->{'irrigate'} = ".false.";
   }
 }
 
@@ -1885,50 +2112,21 @@ sub setup_logic_start_type {
   my $var = "start_type";
   my $drv_start_type = $nl->get_value($var);
   my $my_start_type  = $nl_flags->{'clm_start_type'};
-  my $nsrest         = $nl->get_value('override_nsrest');
-
-  if ( defined($nsrest) ) {
-    if ( $nsrest == 0 ) { $my_start_type = "startup";  }
-    if ( $nsrest == 1 ) { $my_start_type = "continue"; }
-    if ( $nsrest == 3 ) { $my_start_type = "branch";   }
-    if ( "$my_start_type" eq "$drv_start_type" ) {
-      $log->fatal_error("no need to set override_nsrest to same as start_type.");
-    }
-    if ( "$drv_start_type" !~ /startup/ ) {
-      $log->fatal_error("can NOT set override_nsrest if driver is NOT a startup type.");
-    }
-  }
 
   if ( $my_start_type =~ /branch/ ) {
     if (not defined $nl->get_value('nrevsn')) {
       $log->fatal_error("nrevsn is required for a branch type.");
     }
+    if (defined $nl->get_value('use_init_interp')) {
+       if ( &value_is_true($nl->get_value('use_init_interp') ) ) {
+         # Always print this warning, but don't stop if it happens
+         print "\nWARNING: use_init_interp will NOT happen for a branch case.\n\n";
+       }
+    }
   } else {
     if (defined $nl->get_value('nrevsn')) {
       $log->fatal_error("nrevsn should ONLY be set for a branch type.");
     }
-  }
-}
-
-#-------------------------------------------------------------------------------
-
-sub setup_logic_delta_time {
-  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
-
-  if ( defined($opts->{'l_ncpl'}) ) {
-    my $l_ncpl = $opts->{'l_ncpl'};
-    if ( $l_ncpl <= 0 ) {
-      $log->fatal_error("bad value for -l_ncpl option.");
-    }
-    my $val = ( 3600 * 24 ) / $l_ncpl;
-    my $dtime = $nl->get_value('dtime');
-    if ( ! defined($dtime)  ) {
-      add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'dtime', 'val'=>$val);
-    } elsif ( $dtime ne $val ) {
-      $log->fatal_error("can NOT set both -l_ncpl option (via LND_NCPL env variable) AND dtime namelist variable.");
-    }
-  } else {
-    add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'dtime', 'hgrid'=>$nl_flags->{'res'});
   }
 }
 
@@ -1943,13 +2141,84 @@ sub setup_logic_decomp_performance {
 
 #-------------------------------------------------------------------------------
 
-sub setup_logic_snow {
+sub setup_logic_roughness_methods {
   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snowveg_flag', 'phys'=>$nl_flags->{'phys'} );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'z0param_method',
+              'phys'=>$nl_flags->{'phys'} , 'use_fates'=>$nl_flags->{'use_fates'});
+
+  my $var = remove_leading_and_trailing_quotes( $nl->get_value("z0param_method") );
+  if ( $var ne "Meier2022" && $var ne "ZengWang2007" ) {
+    $log->fatal_error("$var is incorrect entry for the namelist variable z0param_method; expected Meier2022 or ZengWang2007");
   }
-  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fsnowoptics' );
+  my $phys = $physv->as_string();
+  if ( $var eq "Meier2022" ) {
+    if ( $phys eq "clm4_5" || $phys eq "clm5_0" ) {
+      $log->fatal_error("z0param_method = $var and phys = $phys, but this method has been tested only with clm6_0 and later versions; to use with earlier versions, disable this error, and add Meier2022 parameters to the corresponding params file");
+    }
+    # Make sure that fates and meier2022 are not both active due to issue #2932
+    if ( &value_is_true($nl_flags->{'use_fates'}) ) {
+      $log->fatal_error("z0param_method = $var and use_fates currently are not compatible.  Please update the z0param_method to ZengWang2007.  See issue #2932 for more information.")
+    }
+  }
+}
+#-------------------------------------------------------------------------------
+
+sub setup_logic_snicar_methods {
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snicar_snw_shape' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snicar_solarspec' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snicar_dust_optics' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snicar_numrad_snw' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snicar_snobc_intmix' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snicar_snodst_intmix' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snicar_use_aerosol' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_snicar_frc' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'do_sno_oc' );
+
+  # Error checking in loop
+  my %supportedSettings = ( 'snicar_solarspec' => "'mid_latitude_winter'", 'snicar_dust_optics' => "'sahara'", 'snicar_numrad_snw' => '5', 'snicar_snodst_intmix' => '.false.', 'snicar_use_aerosol' => '.true.', 'do_sno_oc' => '.false.' );
+  keys %supportedSettings;
+  while ( my ($key, $val) = each %supportedSettings ) {
+    my $var = $nl->get_value($key);
+    if ( $var ne $val ) {
+      $log->warning("$key=$val is the supported option; $var is EXPERIMENTAL, UNSUPPORTED, and UNTESTED!");
+    }
+  }
+
+  # Error checking not in loop
+  my $key1 = 'snicar_snw_shape';
+  my $var1 = $nl->get_value($key1);
+  my $val1a = "'sphere'";  # supported value for this option
+  my $val1b = "'hexagonal_plate'";  # supported value for this option
+  if (($var1 ne $val1a) && ($var1 ne $val1b)) {
+    $log->warning("$key1=$val1a and $val1b are supported; $var1 is EXPERIMENTAL, UNSUPPORTED, and UNTESTED!");
+  }
+
+  # snicar_snobc_intmix and snicar_snodst_intmix cannot both be true, however, they can both be false
+  my $key1 = 'snicar_snobc_intmix';
+  my $key2 = 'snicar_snodst_intmix';
+  my $var1 = $nl->get_value($key1);
+  my $var2 = $nl->get_value($key2);
+  my $val2 = $supportedSettings{$key2};  # supported value for this option
+  if (($var1 eq $var2) && ($var2 ne $val2)) {
+    $log->warning("$key1 = $var1 and $key2 = $var2 do not work together!");
+  }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_snow {
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_thermal_cond_method' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_thermal_cond_glc_method' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_thermal_cond_lake_method' );
+
+  my $numrad_snw = $nl->get_value('snicar_numrad_snw');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fsnowoptics',
+                'snicar_numrad_snw' => $numrad_snw);
   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fsnowaging' );
 }
 
@@ -1959,30 +2228,22 @@ sub setup_logic_glacier {
   #
   # Glacier multiple elevation class options
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $envxml_ref, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl, $envxml_ref) = @_;
 
   my $clm_upvar = "GLC_TWO_WAY_COUPLING";
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-     # glc_do_dynglacier is set via GLC_TWO_WAY_COUPLING; it cannot be set via
-     # user_nl_clm (this is because we might eventually want the coupler and glc
-     # to also respond to GLC_TWO_WAY_COUPLING, by not bothering to send / map
-     # these fields - so we want to ensure that CLM is truly listening to this
-     # shared xml variable and not overriding it)
-     my $var = "glc_do_dynglacier";
-     my $val = logical_to_fortran($envxml_ref->{$clm_upvar});
-     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 'val'=>$val);
-     if (lc($nl->get_value($var)) ne lc($val)) {
-        $log->fatal_error("glc_do_dynglacier can only be set via the env variable $clm_upvar: it can NOT be set in user_nl_clm");
-     }
-
-  } else {
-     # Otherwise if CLM4.0 physics and GLC_TWO_WAY_COUPLING is TRUE -- trigger an error
-     if ( &value_is_true(logical_to_fortran($envxml_ref->{$clm_upvar})) ) {
-        $log->fatal_error( "clm4_0 physics are being used, but $clm_upvar variable is set to true. $clm_upvar can ONLY be set for physics after clm4_5" );
-     }
+  # glc_do_dynglacier is set via GLC_TWO_WAY_COUPLING; it cannot be set via
+  # user_nl_clm (this is because we might eventually want the coupler and glc
+  # to also respond to GLC_TWO_WAY_COUPLING, by not bothering to send / map
+  # these fields - so we want to ensure that CLM is truly listening to this
+  # shared xml variable and not overriding it)
+  my $var = "glc_do_dynglacier";
+  my $val = logical_to_fortran($envxml_ref->{$clm_upvar});
+  add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 'val'=>$val);
+  if (lc($nl->get_value($var)) ne lc($val)) {
+     $log->fatal_error("glc_do_dynglacier can only be set via the env variable $clm_upvar: it can NOT be set in user_nl_clm");
   }
 
-  my $var = "maxpatch_glcmec";
+  my $var = "maxpatch_glc";
   add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 'val'=>$nl_flags->{'glc_nec'} );
 
   my $val = $nl->get_value($var);
@@ -1990,93 +2251,84 @@ sub setup_logic_glacier {
     $log->fatal_error("$var set to $val does NOT agree with -glc_nec argument of $nl_flags->{'glc_nec'} (set with GLC_NEC env variable)");
   }
 
-  if ( $physv->as_long >= $physv->as_long("clm4_5") ) {
-     if ( $nl_flags->{'glc_nec'} < 1 ) {
-        $log->fatal_error("For clm4_5 and later, GLC_NEC must be at least 1.");
-     }
-
-     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'glc_snow_persistence_max_days');
-
-  } else {
-     # clm4_0
-     if ( $nl_flags->{'glc_nec'} > 0 ) {
-        add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'flndtopo'  , 'hgrid'=>$nl_flags->{'res'}, 'mask'=>$nl_flags->{'mask'} );
-        add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fglcmask'  , 'hgrid'=>$nl_flags->{'res'});
-        
-     } else {
-        # glc_nec == 0
-
-        # Error checking for glacier multiple elevation class options when glc_mec off
-        # Make sure various glc_mec-specific logicals are not true, and fglcmask is not set
-        my $glc_dyntopo= $nl->get_value('glc_dyntopo');
-        if ( defined($glc_dyntopo) ) {
-           if ( &value_is_true($glc_dyntopo) ) {
-              $log->fatal_error("glc_dyntopo is true, but glc_nec is equal to zero");
-           }
-        }
-        my $fglcmask = $nl->get_value('fglcmask');
-        if ( defined($fglcmask) ) {
-           $log->fatal_error("fglcmask is set, but glc_nec is equal to zero");
-        }
-     }
+  if ( $nl_flags->{'glc_nec'} < 1 ) {
+     $log->fatal_error("GLC_NEC must be at least 1.");
   }
 
-  # Dependence of albice on glc_nec has gone away starting in CLM4_5. Thus, we
-  # can remove glc_nec from the following call once we ditch CLM4_0.
-  add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'albice', 'glc_nec'=>$nl_flags->{'glc_nec'});
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'glacier_region_behavior');
-     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'glacier_region_melt_behavior');
-     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'glacier_region_ice_runoff_behavior');
-  }
+  add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'glc_snow_persistence_max_days');
+
+  add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'albice');
+  add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'glacier_region_behavior',
+              'glc_use_antarctica'=>$opts->{'glc_use_antarctica'});
+  add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'glacier_region_melt_behavior');
+  add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'glacier_region_ice_runoff_behavior');
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_logic_params_file {
-  # get param data. For 4_0, pft-physiology, for 4_5 old
-  # pft-physiology was used but now now includes CN and BGC century
-  # parameters.
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  # get param data
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'paramfile', 
-                'phys'=>$nl_flags->{'phys'},
-                'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
-  } else {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fpftcon');
-  }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'paramfile',
+              'phys'=>$nl_flags->{'phys'},
+              'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_logic_create_crop_landunit {
   # Create crop land unit
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my $var = 'create_crop_landunit';
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    if ( $nl_flags->{'crop'} eq "on" ) {
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var );
-    }
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 'irrig'=>$nl_flags->{'irrig'} );
-  } else {
-
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 
-                'use_fates'=>$nl_flags->{'use_fates'} );
-    if ( &value_is_true($nl_flags->{'use_fates'}) && &value_is_true($nl->get_value($var)) ) {
-         $log->fatal_error( "$var is true and yet use_fates is being set, which contradicts that (use_fates requires $var to be .false." );
-    }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+              'use_fates'=>$nl_flags->{'use_fates'} );
+  if ( &value_is_true($nl_flags->{'use_fates'}) && &value_is_true($nl->get_value($var)) ) {
+     $log->fatal_error( "$var is true and yet use_fates is being set, which contradicts that (use_fates requires $var to be .false." );
+  }
+  if ( (! &value_is_true($nl_flags->{'use_fates'})) && (! &value_is_true($nl->get_value($var))) ) {
+     $log->fatal_error( "$var is false which is ONLY allowed when FATES is being used" );
   }
 }
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_subgrid {
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+   my $var = 'run_zero_weight_urban';
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'convert_ocean_to_land');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'collapse_urban',
+               'structure'=>$nl_flags->{'structure'});
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'n_dom_landunits',
+               'structure'=>$nl_flags->{'structure'});
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'n_dom_pfts',
+               'structure'=>$nl_flags->{'structure'});
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'toosmall_soil');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'toosmall_crop');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'toosmall_glacier');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'toosmall_lake');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'toosmall_wetland');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'toosmall_urban');
+
+   if ( &value_is_true($nl_flags->{'use_fates'}) && $nl->get_value('n_dom_pfts') != 0 ) {
+      $log->fatal_error( "FATES and n_dom_pfts can NOT be set at the same time" );
+   }
+}
+
 #-------------------------------------------------------------------------------
 
 sub setup_logic_cnfire {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my @fire_consts = ( "rh_low", "rh_hgh", "bt_min", "bt_max", "cli_scale", "boreal_peatfire_c", "non_boreal_peatfire_c",
-                      "pot_hmn_ign_counts_alpha", "cropfire_a1", "occur_hi_gdp_tree", "lfuel", "ufuel", "cmb_cmplt_fact" );
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") && &value_is_true($nl->get_value('use_cn')) ) {
+                      "pot_hmn_ign_counts_alpha", "cropfire_a1", "occur_hi_gdp_tree", "lfuel", "ufuel",
+                      "cmb_cmplt_fact_litter", "cmb_cmplt_fact_cwd", "max_rh30_affecting_fuel",
+                      "defo_fire_precip_thresh_bet", "defo_fire_precip_thresh_bdt",
+                      "borpeat_fire_soilmoist_denom", "nonborpeat_fire_precip_denom" );
+  if ( &value_is_true($nl->get_value('use_cn')) ) {
      foreach my $item ( @fire_consts ) {
         if ( ! &value_is_true($nl_flags->{'cnfireson'} ) ) {
            if ( defined($nl->get_value($item)) ) {
@@ -2085,11 +2337,11 @@ sub setup_logic_cnfire {
         } else {
            my $fire_method = remove_leading_and_trailing_quotes( $nl->get_value('fire_method') );
            add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $item,
-                       'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'}, 
+                       'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'},
                        'fire_method'=>$fire_method );
         }
      }
-  } elsif ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
+  } else {
      foreach my $item ( @fire_consts ) {
         if ( defined($nl->get_value($item)) ) {
            $log->fatal_error( "CN is off which implies that cnfire is off and yet a fire constant ($item) is being set, which contradicts that" );
@@ -2101,9 +2353,9 @@ sub setup_logic_cnfire {
 #-------------------------------------------------------------------------------
 
 sub setup_logic_cnprec {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm5_0") && &value_is_true($nl->get_value('use_cn')) ) {
+  if ( &value_is_true($nl_flags->{'use_cn'}) ) {
      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
                  $nl, 'ncrit', 'use_cn'=>$nl_flags->{'use_cn'});
      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
@@ -2115,53 +2367,65 @@ sub setup_logic_cnprec {
 #-------------------------------------------------------------------------------
 
 sub setup_logic_humanindex {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'calc_human_stress_indices');
-  } else {
-     if ( defined($nl->get_value('calc_human_stress_indices')) ) {
-        $log->fatal_error( "calc_human_stress_indices can NOT be set, for physics versions less than clm4_5" );
-     }
-  }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'calc_human_stress_indices');
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_logic_urban {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'building_temp_method');
-  }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'building_temp_method');
   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'urban_hac');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'urban_explicit_ac');
   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'urban_traffic');
 }
 
 #-------------------------------------------------------------------------------
 
-sub setup_logic_crop {
+sub setup_logic_crop_inparm {
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  if ( &value_is_true($nl->get_value('use_crop')) ) {
+     my $maptype = 'baset_mapping';
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $maptype,
+                 'use_crop'=>$nl->get_value('use_crop') );
+     my $baset_mapping = remove_leading_and_trailing_quotes( $nl->get_value($maptype) );
+     if ( $baset_mapping eq "varytropicsbylat" ) {
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, "baset_latvary_slope",
+                    'use_crop'=>$nl->get_value('use_crop'), $maptype=>$baset_mapping );
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, "baset_latvary_intercept",
+                    'use_crop'=>$nl->get_value('use_crop'), $maptype=>$baset_mapping );
+     } else {
+        error_if_set( $nl, "Can only be set if $maptype == varytropicsbylat", "baset_latvary_slope", "baset_latvary_intercept" );
+     }
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, "initial_seed_at_planting",
+                 'use_crop'=>$nl->get_value('use_crop') );
+
+     my $crop_residue_removal_frac = $nl->get_value('crop_residue_removal_frac');
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'crop_residue_removal_frac' );
+     if ( $crop_residue_removal_frac < 0.0 or $crop_residue_removal_frac > 1.0 ) {
+        $log->fatal_error("crop_residue_removal_frac must be in range [0, 1]");
+     }
+  } else {
+     error_if_set( $nl, "Can NOT be set without crop on", "baset_mapping", "baset_latvary_slope", "baset_latvary_intercept", "crop_residue_removal_frac" );
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'crop_fsat_equals_zero' );
+  }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_tillage {
   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-     if ( &value_is_true($nl->get_value('use_crop')) ) {
-        my $maptype = 'baset_mapping';
-        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $maptype,
-                    'use_crop'=>$nl->get_value('use_crop') );
-        my $baset_mapping = remove_leading_and_trailing_quotes( $nl->get_value($maptype) );
-        if ( $baset_mapping eq "varytropicsbylat" ) {
-           add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, "baset_latvary_slope",
-                       'use_crop'=>$nl->get_value('use_crop'), $maptype=>$baset_mapping );
-           add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, "baset_latvary_intercept",
-                       'use_crop'=>$nl->get_value('use_crop'), $maptype=>$baset_mapping );
-        } else {
-          error_if_set( $nl, "Can only be set if $maptype == varytropicsbylat", "baset_latvary_slope", "baset_latvary_intercept" );
-        }
-        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, "initial_seed_at_planting",
-                    'use_crop'=>$nl->get_value('use_crop') );
-     } else {
-        error_if_set( $nl, "Can NOT be set without crop on", "baset_mapping", "baset_latvary_slope", "baset_latvary_intercept" );
-     }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'tillage_mode',
+              'use_crop'=>$nl_flags->{'use_crop'}, 'phys'=>$physv->as_string() );
+
+  my $tillage_mode = remove_leading_and_trailing_quotes( $nl->get_value( "tillage_mode" ) );
+  if ( $tillage_mode ne "off" && $tillage_mode ne "" && not &value_is_true($nl_flags->{'use_crop'}) ) {
+      $log->fatal_error( "Tillage only works on crop columns, so use_crop must be true if tillage is enabled." );
   }
 }
 
@@ -2176,17 +2440,36 @@ sub error_if_set {
    }
 }
 
-
 #-------------------------------------------------------------------------------
 
 sub setup_logic_soilstate {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'organic_frac_squared' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'soil_layerstruct' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_bedrock',
-                'use_fates'=>$nl_flags->{'use_fates'}, 'vichydro'=>$nl_flags->{'vichydro'} );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'organic_frac_squared' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_bedrock',
+              'use_fates'=>$nl_flags->{'use_fates'}, 'vichydro'=>$nl_flags->{'vichydro'} );
+
+  my $var1 = "soil_layerstruct_predefined";
+  my $var2 = "soil_layerstruct_userdefined";
+  my $var3 = "soil_layerstruct_userdefined_nlevsoi";
+  my $soil_layerstruct_predefined = $nl->get_value($var1);
+  my $soil_layerstruct_userdefined = $nl->get_value($var2);
+  my $soil_layerstruct_userdefined_nlevsoi = $nl->get_value($var3);
+
+  if (defined($soil_layerstruct_userdefined)) {
+    if (defined($soil_layerstruct_predefined)) {
+      $log->fatal_error("You have set both soil_layerstruct_userdefined and soil_layerstruct_predefined in your namelist; model cannot determine which to use");
+    }
+    if (not defined($soil_layerstruct_userdefined_nlevsoi)) {
+      $log->fatal_error("You have set soil_layerstruct_userdefined and NOT set soil_layerstruct_userdefined_nlevsoi in your namelist; both MUST be set");
+    }
+  } else {
+    if (defined($soil_layerstruct_userdefined_nlevsoi)) {
+      $log->fatal_error("You have set soil_layerstruct_userdefined_nlevsoi and NOT set soil_layerstruct_userdefined in your namelist; EITHER set both OR neither; in the latter case soil_layerstruct_predefined will be assigned a default value");
+    } else {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'soil_layerstruct_predefined',
+                  'structure'=>$nl_flags->{'structure'});
+    }
   }
 }
 
@@ -2196,30 +2479,26 @@ sub setup_logic_demand {
   #
   # Deal with options that the user has said are required...
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   my %settings;
   $settings{'hgrid'}          = $nl_flags->{'res'};
   $settings{'sim_year'}       = $nl_flags->{'sim_year'};
   $settings{'sim_year_range'} = $nl_flags->{'sim_year_range'};
+  $settings{'use_vichydro'}   = $nl_flags->{'use_vichydro'};
   $settings{'mask'}           = $nl_flags->{'mask'};
   $settings{'crop'}           = $nl_flags->{'crop'};
-  $settings{'rcp'}            = $nl_flags->{'rcp'};
+  $settings{'ssp_rcp'}        = $nl_flags->{'ssp_rcp'};
   $settings{'glc_nec'}        = $nl_flags->{'glc_nec'};
-  if ( $physv->as_long() >= $physv->as_long("clm4_5")) {
-    # necessary for demand to be set correctly (flanduse_timeseries requires
-    # use_crop, maybe other options require other flags?)!
-    $settings{'irrigate'}            = $nl_flags->{'irrigate'};
-    $settings{'use_cn'}              = $nl_flags->{'use_cn'};
-    $settings{'use_cndv'}            = $nl_flags->{'use_cndv'};
-    $settings{'use_lch4'}            = $nl_flags->{'use_lch4'};
-    $settings{'use_nitrif_denitrif'} = $nl_flags->{'use_nitrif_denitrif'};
-    $settings{'use_vertsoilc'}       = $nl_flags->{'use_vertsoilc'};
-    $settings{'use_century_decomp'}  = $nl_flags->{'use_century_decomp'};
-    $settings{'use_crop'}            = $nl_flags->{'use_crop'};
-  } elsif ( $physv->as_long() == $physv->as_long("clm4_0")) {
-    $settings{'irrig'}          = $nl_flags->{'irrig'};
-  }
+  # necessary for demand to be set correctly (flanduse_timeseries requires
+  # use_crop, maybe other options require other flags?)!
+  $settings{'irrigate'}            = $nl_flags->{'irrigate'};
+  $settings{'use_cn'}              = $nl_flags->{'use_cn'};
+  $settings{'use_cndv'}            = $nl_flags->{'use_cndv'};
+  $settings{'use_lch4'}            = $nl_flags->{'use_lch4'};
+  $settings{'use_nitrif_denitrif'} = $nl_flags->{'use_nitrif_denitrif'};
+  $settings{'use_crop'}            = $nl_flags->{'use_crop'};
+  $settings{'neon'}                = $nl_flags->{'neon'};
 
   my $demand = $nl->get_value('clm_demand');
   if (defined($demand)) {
@@ -2245,7 +2524,20 @@ sub setup_logic_demand {
     if ( $item eq "finidat" ) {
         $log->fatal_error( "Do NOT put findat in the clm_demand list, set the clm_start_type=startup so initial conditions are required");
     }
+    # For landuse.timeseries try with crop on first eise try with exact settings
+    # Logic for this is identical for fsurdat
+    if ( $item eq "flanduse_timeseries" ) {
+       $settings{'use_crop'} = ".true.";
+       $settings{'nofail'}   = 1;
+    }
     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $item, %settings );
+    if ( $item eq "flanduse_timeseries" ) {
+       $settings{'nofail'}   = 0;
+       $settings{'use_crop'} = $nl_flags->{'use_crop'};
+       if ( ! defined($nl->get_value( $item )) ) {
+          add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $item, %settings );
+       }
+    }
   }
 }
 
@@ -2257,8 +2549,9 @@ sub setup_logic_surface_dataset {
   # consistent with it
   # MUST BE AFTER: setup_logic_demand which is where flanduse_timeseries is set
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts_in, $nl_flags, $definition, $defaults, $nl, $xmlvar_ref) = @_;
 
+  my $opts = $opts_in;
   $nl_flags->{'flanduse_timeseries'} = "null";
   my $flanduse_timeseries = $nl->get_value('flanduse_timeseries');
   if (defined($flanduse_timeseries)) {
@@ -2271,26 +2564,52 @@ sub setup_logic_surface_dataset {
   }
   $flanduse_timeseries = $nl_flags->{'flanduse_timeseries'};
 
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    if ($flanduse_timeseries ne "null" && $nl_flags->{'bgc_mode'} eq "cndv" ) {
-        $log->fatal_error( "dynamic PFT's (setting flanduse_timeseries) are incompatible with dynamic vegetation ('-bgc cndv' in CLM_CONFIG_OPTS)." );
-    }
-
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fsurdat',
-                'hgrid'=>$nl_flags->{'res'},
-                'sim_year'=>$nl_flags->{'sim_year'}, 'irrig'=>$nl_flags->{'irrig'},
-                'crop'=>$nl_flags->{'crop'}, 'glc_nec'=>$nl_flags->{'glc_nec'});
-  } else{
-    if ($flanduse_timeseries ne "null" && &value_is_true($nl_flags->{'use_cndv'}) ) {
-        $log->fatal_error( "dynamic PFT's (setting flanduse_timeseries) are incompatible with dynamic vegetation (use_cndv=.true)." );
-    }
-    if ($flanduse_timeseries ne "null" && &value_is_true($nl_flags->{'use_fates'}) ) {
-        $log->fatal_error( "dynamic PFT's (setting flanduse_timeseries) are incompatible with ecosystem dynamics (use_fates=.true)." );
-    }
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fsurdat',
-                'hgrid'=>$nl_flags->{'res'},
-                'sim_year'=>$nl_flags->{'sim_year'}, 'irrigate'=>$nl_flags->{'irrigate'},
-                'use_crop'=>$nl_flags->{'use_crop'}, 'glc_nec'=>$nl_flags->{'glc_nec'});
+  if ($flanduse_timeseries ne "null" && &value_is_true($nl_flags->{'use_cndv'}) ) {
+     $log->fatal_error( "dynamic PFT's (setting flanduse_timeseries) are incompatible with dynamic vegetation (use_cndv=.true)." );
+  }
+  # Turn test option off for NEON until after XML is interpreted
+  my $test_files = $opts->{'test'};
+  if ( &value_is_true($nl_flags->{'neon'})) {
+     $opts->{'test'} = 0;
+  }
+  #
+  # Always get the crop version of the datasets now and let the code turn it into the form desired
+  # Provided this isn't with FATES on
+  #
+  my $var = "fsurdat";
+  if ( !  &value_is_true($nl_flags->{'use_fates'}) ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+                 'hgrid'=>$nl_flags->{'res'}, 'ssp_rcp'=>$nl_flags->{'ssp_rcp'},
+                 'neon'=>$nl_flags->{'neon'}, 'neonsite'=>$nl_flags->{'neonsite'},
+                 'sim_year'=>$nl_flags->{'sim_year'}, 'use_vichydro'=>$nl_flags->{'use_vichydro'},
+                 'use_crop'=>".true.", 'use_fates'=>$nl_flags->{'use_fates'}, 'nofail'=>1);
+  }
+  # If didn't find the crop version check for the exact match
+  my $fsurdat = $nl->get_value($var);
+  if ( ! defined($fsurdat) ) {
+     if ( !  &value_is_true($nl_flags->{'use_fates'}) ) {
+        $log->verbose_message( "Crop version of $var NOT found, searching for an exact match" );
+     }
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+                 'hgrid'=>$nl_flags->{'res'}, 'ssp_rcp'=>$nl_flags->{'ssp_rcp'}, 'use_vichydro'=>$nl_flags->{'use_vichydro'},
+                 'sim_year'=>$nl_flags->{'sim_year'}, 'use_fates'=>$nl_flags->{'use_fates'},
+                 'neon'=>$nl_flags->{'neon'}, 'neonsite'=>$nl_flags->{'neonsite'},
+                 'use_crop'=>$nl_flags->{'use_crop'} );
+  }
+  #
+  # Expand the XML variables for NEON cases so that NEONSITE will be used and test for existence
+  #
+  if ( &value_is_true($nl_flags->{'neon'}) ) {
+     my $fsurdat = $nl->get_value($var);
+     my $newval = SetupTools::expand_xml_var( $fsurdat, $xmlvar_ref );
+     if ( $newval ne $fsurdat ) {
+        my $group = $definition->get_group_name($var);
+        $nl->set_variable_value($group, $var, $newval);
+        $log->verbose_message( "This is a NEON site and the fsurdat file selected is: $newval" );
+        if ( $test_files and ($newval !~ /null|none/) and (! -f remove_leading_and_trailing_quotes($newval) ) ) {
+          $log->fatal_error("file not found: $var = $newval");
+        }
+     }
   }
 }
 
@@ -2303,18 +2622,17 @@ sub setup_logic_initial_conditions {
   # or just ignore the year of the initial date via the -ignore_ic_year option.
   #
   # MUST BE AFTER: setup_logic_demand   which is where flanduse_timeseries is set
-  #         AFTER: setup_logic_irrigate which is where irrig (or irrigate) is set
+  #         AFTER: setup_logic_irrigate which is where irrigate is set
+  #         AFTER: setup_logic_exice    which is where use_excess_ice is set
   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
 
   my $var = "finidat";
   my $finidat = $nl->get_value($var);
+  $nl_flags->{'excess_ice_on_finidat'} = "unknown";
   if ( $nl_flags->{'clm_start_type'} =~ /cold/ ) {
-    if (defined $finidat ) {
-      $log->warning("setting $var (either explicitly in your user_nl_clm or by doing a hybrid or branch RUN_TYPE)\n is incomptable with using a cold start" .
+    if (defined $finidat && !&value_is_true(($nl->get_value('use_fates')))) {
+      $log->fatal_error("setting $var (either explicitly in your user_nl_clm or by doing a hybrid or branch RUN_TYPE)\n is incompatible with using a cold start" .
               " (by setting CLM_FORCE_COLDSTART=on)." );
-      $log->warning("Overridding input $var file with one specifying that this is a cold start from arbitrary initial conditions." );
-      my $group = $definition->get_group_name($var);
-      $nl->set_variable_value($group, $var, "' '" );
     }
     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
                 $var, 'val'=>"' '", 'no_abspath'=>1);
@@ -2328,42 +2646,45 @@ sub setup_logic_initial_conditions {
   }
   my $useinitvar = "use_init_interp";
 
+  my %settings;
+  my $use_init_interp_default = $nl->get_value($useinitvar);
+  $settings{$useinitvar} = $use_init_interp_default;
+  if ( string_is_undef_or_empty( $use_init_interp_default ) ) {
+    $use_init_interp_default = $defaults->get_value($useinitvar, \%settings);
+    $settings{$useinitvar} = ".false.";
+  }
   if (not defined $finidat ) {
     my $ic_date = $nl->get_value('start_ymd');
-    my $st_year = int( $ic_date / 10000);
+    my $st_year = $nl_flags->{'st_year'};
     my $nofail = 1;
-    my %settings;
     $settings{'hgrid'}   = $nl_flags->{'res'};
     $settings{'phys'}    = $physv->as_string();
     $settings{'nofail'}  = $nofail;
     my $fsurdat          = $nl->get_value('fsurdat');
     $fsurdat             =~ s!(.*)/!!;
     $settings{'fsurdat'} = $fsurdat;
+    $settings{'do_transient_pfts'} = $nl->get_value('do_transient_pfts');
     #
     # If not transient use sim_year, otherwise use date
     #
     if (string_is_undef_or_empty($nl->get_value('flanduse_timeseries'))) {
        $settings{'sim_year'}     = $nl_flags->{'sim_year'};
-       $opts->{'ignore_ic_year'} = 1; 
+       $opts->{'ignore_ic_year'} = 1;
     } else {
-       delete( $settings{'sim_year'} );
+       $settings{'sim_year'}     = $st_year;
     }
-    if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-       $settings{'bgc'}    = $nl_flags->{'bgc_mode'};
-       foreach my $item ( "mask", "maxpft", "irrig", "glc_nec", "crop", "lnd_tuning_mode" ) {
-          $settings{$item}    = $nl_flags->{$item};
-       }
-    } else {
-       foreach my $item ( "mask", "maxpft", "irrigate", "glc_nec", "use_crop", "use_cn", "use_cndv", 
-                          "use_nitrif_denitrif", "use_vertsoilc", "use_century_decomp", "use_fates",
-                          "lnd_tuning_mode"
-                        ) {
-          $settings{$item}    = $nl_flags->{$item};
-       }
+    foreach my $item ( "mask", "maxpft", "irrigate", "glc_nec", "use_crop", "use_cn", "use_cndv",
+                       "use_fates", "use_excess_ice",
+                       "lnd_tuning_mode",
+                     ) {
+       $settings{$item}    = $nl_flags->{$item};
     }
     if ($opts->{'ignore_ic_date'}) {
       if ( &value_is_true($nl_flags->{'use_crop'}) ) {
-        $log->fatal_error("using ignore_ic_date is incompatable with crop!");
+        $log->warning("using ignore_ic_date is incompatable with crop! If you choose to ignore this error, " .
+                      "the counters since planting for crops will be messed up. \nSo you should ignore at " .
+                      "least the first season for crops. And since it will impact the 20 year means, ideally the " .
+                      "first 20 years should be ignored.");
       }
     } elsif ($opts->{'ignore_ic_year'}) {
        $settings{'ic_md'} = $ic_date;
@@ -2372,58 +2693,90 @@ sub setup_logic_initial_conditions {
     }
     my $try = 0;
     my $done = 2;
-    my $use_init_interp_default = $nl->get_value($useinitvar);
-    if ( string_is_undef_or_empty( $use_init_interp_default ) ) {
-      $use_init_interp_default = ".false.";
-    }
-    $settings{$useinitvar} = $use_init_interp_default;
     do {
        $try++;
+       $nl_flags->{'excess_ice_on_finidat'} = $settings{'use_excess_ice'};
        add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, %settings );
        # If couldn't find a matching finidat file, check if can turn on interpolation and try to find one again
        $finidat = $nl->get_value($var);
-       if ( (not defined $finidat ) && ($physv->as_long() >= $physv->as_long("clm4_5")) ) {
+       if (not defined $finidat) {
           # Delete any date settings, except for crop
           delete( $settings{'ic_ymd'} );
           delete( $settings{'ic_md'}  );
-          if ( &value_is_true($nl_flags->{'use_crop'}) ) {
-             $settings{'ic_md'} = $ic_date;
-          }
+          #if ( &value_is_true($nl_flags->{'use_crop'}) ) {
+             #$settings{'ic_md'} = $ic_date;
+          #}
           add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, "init_interp_sim_years" );
           add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, "init_interp_how_close" );
-          foreach my $sim_yr ( split( /,/, $nl->get_value("init_interp_sim_years") )) {
-             if ( abs($st_year - $sim_yr) < $nl->get_value("init_interp_how_close") ) {
-                $settings{'sim_year'} = $sim_yr;
+          #
+          # Figure out which sim_year has a usable finidat file that is closest to the desired one
+          #
+          my $close = $nl->get_value("init_interp_how_close");
+          my $closest_sim_year = undef;
+          my @sim_years = split( /,/, $nl->get_value("init_interp_sim_years") );
+SIMYR:    foreach my $sim_yr ( @sim_years ) {
+             my $how_close = undef;
+             if ( $nl_flags->{'sim_year'} eq "PtVg" ) {
+                $how_close = abs(1850 - $sim_yr);
+             } elsif ( $nl_flags->{'flanduse_timeseries'} eq "null" ) {
+                $how_close = abs($nl_flags->{'sim_year'} - $sim_yr);
+             } else {
+                $how_close = abs($st_year - $sim_yr);
              }
-          } 
-          add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $useinitvar,
-                     'use_cndv'=>$nl_flags->{'use_cndv'}, 'phys'=>$physv->as_string(),
-                     'sim_year'=>$settings{'sim_year'}, 'nofail'=>1, 'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'},
-                     'use_fates'=>$nl_flags->{'use_fates'} );
-          $settings{$useinitvar} = $nl->get_value($useinitvar);
-          if ( $try > 1 ) {
-             my $group = $definition->get_group_name($useinitvar);
-             $nl->set_variable_value($group, $useinitvar, $use_init_interp_default );
-          }
-          if ( &value_is_true($nl->get_value($useinitvar) ) ) {
+             if ( ($sim_yr == $sim_years[-1]) || (($how_close < $nl->get_value("init_interp_how_close")) && ($how_close < $close)) ) {
+                my $group = $definition->get_group_name($useinitvar);
+                $settings{'sim_year'} = $sim_yr;
+                $settings{$useinitvar} = $defaults->get_value($useinitvar, \%settings);
+                if ( ! defined($settings{$useinitvar}) ) {
+                   $settings{$useinitvar} = $use_init_interp_default;
+                }
+                if ( &value_is_true($settings{$useinitvar}) ) {
 
-             add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, "init_interp_attributes",
-                        'sim_year'=>$settings{'sim_year'}, 'use_cndv'=>$nl_flags->{'use_cndv'}, 
-                        'glc_nec'=>$nl_flags->{'glc_nec'}, 'use_fates'=>$nl_flags->{'use_fates'},
-                        'use_cn'=>$nl_flags->{'use_cn'}, 'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'},'nofail'=>1 );
-             my $attributes_string = remove_leading_and_trailing_quotes($nl->get_value("init_interp_attributes"));
-             foreach my $pair ( split( /\s/, $attributes_string) ) {
-                if ( $pair =~ /^([a-z_]+)=([a-z._0-9]+)$/ ) {
-                   $settings{$1} = $2;
+                   if ( ($how_close < $nl->get_value("init_interp_how_close")) && ($how_close < $close) ) {
+                      $close = $how_close;
+                      $closest_sim_year = $sim_yr;
+                   }
+                }
+             }
+          }    # SIMYR:
+          $settings{'sim_year'} = $closest_sim_year;
+          # Add options set here to the "$set" variable below...
+          add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $useinitvar,
+                      'use_cndv'=>$nl_flags->{'use_cndv'}, 'phys'=>$physv->as_string(), 'hgrid'=>$nl_flags->{'res'},
+                      'sim_year'=>$settings{'sim_year'}, 'nofail'=>1, 'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'},
+                      'use_fates'=>$nl_flags->{'use_fates'} );
+          $settings{$useinitvar} = $nl->get_value($useinitvar);
+          if ( ! &value_is_true($nl->get_value($useinitvar) ) ) {
+             if ( $nl_flags->{'clm_start_type'} =~ /startup/ ) {
+                my $err_msg = "clm_start_type is startup so an initial conditions ($var) file is required,";
+                if ( defined($use_init_interp_default) ) {
+                   $log->fatal_error($err_msg." but can't find one without $useinitvar being set to true, change it to true in your user_nl_clm file in your case");
                 } else {
-                   $log->fatal_error("Problem interpreting init_interp_attributes");
+                   my $set = "Relevent settings: use_cndv = ". $nl_flags->{'use_cndv'} . " phys = " .
+                              $physv->as_string() . " hgrid = " . $nl_flags->{'res'} . " sim_year = " .
+                              $settings{'sim_year'} . " lnd_tuning_mode = " . $nl_flags->{'lnd_tuning_mode'} .
+                              "use_fates = " . $nl_flags->{'use_fates'};
+                   $log->fatal_error($err_msg." but the default setting of $useinitvar is false, so set both $var to a startup file and $useinitvar==TRUE, or developers should modify the namelist_defaults file".$set);
                 }
              }
           } else {
-             if ( $nl_flags->{'clm_start_type'} =~ /startup/  ) {
-                $log->fatal_error("clm_start_type is startup so an initial conditions ($var) file is required, but can't find one without $useinitvar being set to true");
+             my $stat = add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, "init_interp_attributes",
+                                 'sim_year'=>$settings{'sim_year'}, 'use_cndv'=>$nl_flags->{'use_cndv'},
+                                 'glc_nec'=>$nl_flags->{'glc_nec'}, 'use_fates'=>$nl_flags->{'use_fates'},
+                                 'hgrid'=>$nl_flags->{'res'},
+                                 'use_cn'=>$nl_flags->{'use_cn'}, 'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'}, 'nofail'=>1 );
+             if ( $stat ) {
+                $log->fatal_error("$useinitvar is NOT synchronized with init_interp_attributes in the namelist_defaults file, this should be corrected there");
              }
-             $try = $done;
+             my $attributes = $nl->get_value("init_interp_attributes");
+             my $attributes_string = remove_leading_and_trailing_quotes($attributes);
+             foreach my $pair ( split( /\s/, $attributes_string) ) {
+                if ( $pair =~ /^([a-z_]+)=([a-zA-Z._0-9]+)$/ ) {
+                   $settings{$1} = $2;
+                } else {
+                   $log->fatal_error("Problem interpreting init_interp_attributes from the namelist_defaults file: $pair");
+                }
+             }
           }
        } else {
          $try = $done
@@ -2436,8 +2789,18 @@ sub setup_logic_initial_conditions {
   }
   $finidat = $nl->get_value($var);
   if ( &value_is_true($nl->get_value($useinitvar) ) && string_is_undef_or_empty($finidat) ) {
-     $log->fatal_error("$useinitvar is set BUT $var is NOT, need to set both" );
+     if ( ! defined($use_init_interp_default) ) {
+        $log->fatal_error("You set $useinitvar but a $var file could not be found for this case, try setting $var explicitly, and/or removing the setting for $useinitvar" );
+     } else {
+        $log->fatal_error("$useinitvar is being set for you but a $var was not found, so $useinitvar, init_interp_attributes, and finidat must not be set correctly for this configuration in the namelist_default file" );
+     }
   }
+
+  # this check has to be here and not earlier since use_init_interp is set here and hillslope is already set above in setup_logic_hillslope
+  if ( &value_is_true($nl->get_value($useinitvar)) && value_is_true($nl->get_value("use_hillslope")) ) {
+     $log->warning("WARNING: You have set use_hillslope while $useinitvar is TRUE.\n This means all hillslope columns in a gridcell will read identical values from initial conditions, even if the initial conditions (finidat) file has hillslope information. If you are sure you want this behaviour, add -ignore_warnings to CLM_BLDNML_OPTS.")
+}
+
 } # end initial conditions
 
 #-------------------------------------------------------------------------------
@@ -2446,12 +2809,20 @@ sub setup_logic_dynamic_subgrid {
    #
    # Options controlling which parts of flanduse_timeseries to use
    #
-   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-   setup_logic_do_transient_pfts($opts, $nl_flags, $definition, $defaults, $nl, $physv);
-   setup_logic_do_transient_crops($opts, $nl_flags, $definition, $defaults, $nl, $physv);
-   setup_logic_do_harvest($opts, $nl_flags, $definition, $defaults, $nl, $physv);
+   setup_logic_do_transient_pfts($opts, $nl_flags, $definition, $defaults, $nl);
+   setup_logic_do_transient_crops($opts, $nl_flags, $definition, $defaults, $nl);
+   setup_logic_do_transient_lakes($opts, $nl_flags, $definition, $defaults, $nl);
+   setup_logic_do_transient_urban($opts, $nl_flags, $definition, $defaults, $nl);
+   setup_logic_do_harvest($opts, $nl_flags, $definition, $defaults, $nl);
+   setup_logic_do_grossunrep($opts, $nl_flags, $definition, $defaults, $nl);
 
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'reset_dynbal_baselines');
+   if ( &value_is_true($nl->get_value('reset_dynbal_baselines')) &&
+        &remove_leading_and_trailing_quotes($nl_flags->{'clm_start_type'}) eq "branch") {
+      $log->fatal_error("reset_dynbal_baselines has no effect in a branch run");
+   }
 }
 
 sub setup_logic_do_transient_pfts {
@@ -2464,52 +2835,75 @@ sub setup_logic_do_transient_pfts {
    # - use_cndv
    # - use_fates
    #
-   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
    my $var = 'do_transient_pfts';
 
-   if ($physv->as_long() >= $physv->as_long("clm4_5")) {
-      # Start by assuming a default value of '.true.'. Then check a number of
-      # conditions under which do_transient_pfts cannot be true. Under these
-      # conditions: (1) set default value to '.false.'; (2) make sure that the
-      # value is indeed false (e.g., that the user didn't try to set it to true).
+   # Start by assuming a default value of '.true.'. Then check a number of
+   # conditions under which do_transient_pfts cannot be true. Under these
+   # conditions: (1) set default value to '.false.'; (2) make sure that the
+   # value is indeed false (e.g., that the user didn't try to set it to true).
 
-      my $default_val = ".true.";
+   my $default_val = ".true.";
 
-      # cannot_be_true will be set to a non-empty string in any case where
-      # do_transient_pfts should not be true; if it turns out that
-      # do_transient_pfts IS true in any of these cases, a fatal error will be
-      # generated
-      my $cannot_be_true = "";
+   # cannot_be_true will be set to a non-empty string in any case where
+   # do_transient_pfts should not be true; if it turns out that
+   # do_transient_pfts IS true in any of these cases, a fatal error will be
+   # generated
+   my $cannot_be_true = "";
 
-      if (string_is_undef_or_empty($nl->get_value('flanduse_timeseries'))) {
-         $cannot_be_true = "$var can only be set to true when running a transient case (flanduse_timeseries non-blank)";
+   my $n_dom_pfts = $nl->get_value( 'n_dom_pfts' );
+   my $n_dom_landunits = $nl->get_value( 'n_dom_landunits' );
+   my $toosmall_soil = $nl->get_value( 'toosmall_soil' );
+   my $toosmall_crop = $nl->get_value( 'toosmall_crop' );
+   my $toosmall_glacier = $nl->get_value( 'toosmall_glacier' );
+   my $toosmall_lake = $nl->get_value( 'toosmall_lake' );
+   my $toosmall_wetland = $nl->get_value( 'toosmall_wetland' );
+   my $toosmall_urban = $nl->get_value( 'toosmall_urban' );
+
+   if (string_is_undef_or_empty($nl->get_value('flanduse_timeseries'))) {
+      $cannot_be_true = "$var can only be set to true when running a transient case (flanduse_timeseries non-blank)";
+   } elsif (&value_is_true($nl->get_value('use_cndv'))) {
+      $cannot_be_true = "$var cannot be combined with use_cndv";
+   } elsif (&value_is_true($nl->get_value('use_fates'))) {
+      $cannot_be_true = "$var cannot be combined with use_fates";
+   } elsif (&value_is_true($nl->get_value('use_hillslope'))) {
+      $cannot_be_true = "$var cannot be combined with use_hillslope";
+   }
+
+   if ($cannot_be_true) {
+      $default_val = ".false.";
+   }
+
+   if (!$cannot_be_true) {
+      # Note that, if the variable cannot be true, we don't call add_default
+      # - so that we don't clutter up the namelist with variables that don't
+      # matter for this case
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, val=>$default_val);
+   }
+
+   # Make sure the value is false when it needs to be false - i.e., that the
+   # user hasn't tried to set a true value at an inappropriate time.
+
+   if (&value_is_true($nl->get_value($var)) && $cannot_be_true) {
+      $log->fatal_error($cannot_be_true);
+   }
+
+   # if do_transient_pfts is .true. and any of these (n_dom_* or toosmall_*)
+   # are > 0 or collapse_urban = .true., or vars_1dwt_w_time = .false., then give fatal error
+   if (&value_is_true($nl->get_value($var))) {
+      if (&value_is_true($nl->get_value('collapse_urban'))) {
+         $log->fatal_error("$var cannot be combined with collapse_urban");
       }
-      elsif (&value_is_true($nl->get_value('use_cndv'))) {
-         $cannot_be_true = "$var cannot be combined with use_cndv";
-      }
-      elsif (&value_is_true($nl->get_value('use_fates'))) {
-         $cannot_be_true = "$var cannot be combined with use_fates";
+      if ($n_dom_pfts > 0 || $n_dom_landunits > 0 || $toosmall_soil > 0 || $toosmall_crop > 0 || $toosmall_glacier > 0 || $toosmall_lake > 0 || $toosmall_wetland > 0 || $toosmall_urban > 0) {
+         $log->fatal_error("$var cannot be combined with any of the of the following > 0: n_dom_pfts > 0, n_dom_landunit > 0, toosmall_soi > 0._r8, toosmall_crop > 0._r8, toosmall_glacier > 0._r8, toosmall_lake > 0._r8, toosmall_wetland > 0._r8, toosmall_urban > 0._r8");
       }
 
-      if ($cannot_be_true) {
-         $default_val = ".false.";
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'vars_1dwt_w_time',
+               'do_transient_pfts'=>$nl_flags->{'do_transient_pfts'});
+      if (!&value_is_true($nl->get_value('vars_1dwt_w_time'))) {
+        $log->fatal_error("vars_1dwt_w_time cannot be .false. if do_transient_pfts is .true.");
       }
-
-      if (!$cannot_be_true) {
-         # Note that, if the variable cannot be true, we don't call add_default
-         # - so that we don't clutter up the namelist with variables that don't
-         # matter for this case
-         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, val=>$default_val);
-      }
-
-      # Make sure the value is false when it needs to be false - i.e., that the
-      # user hasn't tried to set a true value at an inappropriate time.
-
-      if (&value_is_true($nl->get_value($var)) && $cannot_be_true) {
-         $log->fatal_error($cannot_be_true);
-      }
-
    }
 }
 
@@ -2523,55 +2917,239 @@ sub setup_logic_do_transient_crops {
    # - use_crop
    # - use_fates
    #
-   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
    my $var = 'do_transient_crops';
 
-   if ($physv->as_long() >= $physv->as_long("clm4_5")) {
-      # Start by assuming a default value of '.true.'. Then check a number of
-      # conditions under which do_transient_crops cannot be true. Under these
-      # conditions: (1) set default value to '.false.'; (2) make sure that the
-      # value is indeed false (e.g., that the user didn't try to set it to true).
+   # Start by assuming a default value of '.true.'. Then check a number of
+   # conditions under which do_transient_crops cannot be true. Under these
+   # conditions: (1) set default value to '.false.'; (2) make sure that the
+   # value is indeed false (e.g., that the user didn't try to set it to true).
 
-      my $default_val = ".true.";
+   my $default_val = ".true.";
 
-      # cannot_be_true will be set to a non-empty string in any case where
-      # do_transient_crops should not be true; if it turns out that
-      # do_transient_crops IS true in any of these cases, a fatal error will be
-      # generated
-      my $cannot_be_true = "";
+   # cannot_be_true will be set to a non-empty string in any case where
+   # do_transient_crops should not be true; if it turns out that
+   # do_transient_crops IS true in any of these cases, a fatal error will be
+   # generated
+   my $cannot_be_true = "";
 
-      if (string_is_undef_or_empty($nl->get_value('flanduse_timeseries'))) {
-         $cannot_be_true = "$var can only be set to true when running a transient case (flanduse_timeseries non-blank)";
+   my $n_dom_pfts = $nl->get_value( 'n_dom_pfts' );
+   my $n_dom_landunits = $nl->get_value( 'n_dom_landunits' );
+   my $toosmall_soil = $nl->get_value( 'toosmall_soil' );
+   my $toosmall_crop = $nl->get_value( 'toosmall_crop' );
+   my $toosmall_glacier = $nl->get_value( 'toosmall_glacier' );
+   my $toosmall_lake = $nl->get_value( 'toosmall_lake' );
+   my $toosmall_wetland = $nl->get_value( 'toosmall_wetland' );
+   my $toosmall_urban = $nl->get_value( 'toosmall_urban' );
+
+   if (string_is_undef_or_empty($nl->get_value('flanduse_timeseries'))) {
+      $cannot_be_true = "$var can only be set to true when running a transient case (flanduse_timeseries non-blank)";
+   } elsif (&value_is_true($nl->get_value('use_fates'))) {
+      # In principle, use_fates should be compatible with
+      # do_transient_crops. However, this hasn't been tested, so to be safe,
+      # we are not allowing this combination for now.
+      $cannot_be_true = "$var has not been tested with FATES, so for now these two options cannot be combined";
+   } elsif (&value_is_true($nl->get_value('use_hillslope'))) {
+      $cannot_be_true = "$var cannot be combined with use_hillslope";
+   }
+
+   if ($cannot_be_true) {
+      $default_val = ".false.";
+   }
+
+   if (!$cannot_be_true) {
+      # Note that, if the variable cannot be true, we don't call add_default
+      # - so that we don't clutter up the namelist with variables that don't
+      # matter for this case
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, val=>$default_val);
+   }
+
+   # Make sure the value is false when it needs to be false - i.e., that the
+   # user hasn't tried to set a true value at an inappropriate time.
+
+   if (&value_is_true($nl->get_value($var)) && $cannot_be_true) {
+      $log->fatal_error($cannot_be_true);
+   }
+
+   # if do_transient_crops is .true. and any of these (n_dom_* or toosmall_*)
+   # are > 0 or collapse_urban = .true., or vars_1dwt_w_time = .false., then give fatal error
+   if (&value_is_true($nl->get_value($var))) {
+      if (&value_is_true($nl->get_value('collapse_urban'))) {
+         $log->fatal_error("$var cannot be combined with collapse_urban");
       }
-      elsif (!&value_is_true($nl->get_value('use_crop'))) {
-         $cannot_be_true = "$var can only be set to true when running with use_crop = true";
-      }
-      elsif (&value_is_true($nl->get_value('use_fates'))) {
-         # In principle, use_fates should be compatible with
-         # do_transient_crops. However, this hasn't been tested, so to be safe,
-         # we are not allowing this combination for now.
-         $cannot_be_true = "$var has not been tested with ED, so for now these two options cannot be combined";
+      if ($n_dom_pfts > 0 || $n_dom_landunits > 0 || $toosmall_soil > 0 || $toosmall_crop > 0 || $toosmall_glacier > 0 || $toosmall_lake > 0 || $toosmall_wetland > 0 || $toosmall_urban > 0) {
+         $log->fatal_error("$var cannot be combined with any of the of the following > 0: n_dom_pfts > 0, n_dom_landunit > 0, toosmall_soil > 0._r8, toosmall_crop > 0._r8, toosmall_glacier > 0._r8, toosmall_lake > 0._r8, toosmall_wetland > 0._r8, toosmall_urban > 0._r8");
       }
 
-      if ($cannot_be_true) {
-         $default_val = ".false.";
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'vars_1dwt_w_time',
+               'do_transient_crops'=>$nl_flags->{'do_transient_crops'});
+      if (!&value_is_true($nl->get_value('vars_1dwt_w_time'))) {
+        $log->fatal_error("vars_1dwt_w_time cannot be .false. if do_transient_crops is .true.");
+      }
+   }
+
+   my $dopft = "do_transient_pfts";
+   # Make sure the value agrees with the do_transient_pft flag
+   if ( (  &value_is_true($nl->get_value($var))) && (! &value_is_true($nl->get_value($dopft))) ||
+        (! &value_is_true($nl->get_value($var))) && (  &value_is_true($nl->get_value($dopft))) ) {
+      $log->fatal_error("$var and $dopft do NOT agree and need to");
+   }
+}
+
+sub setup_logic_do_transient_lakes {
+   #
+   # Set do_transient_lakes default value, and perform error checking on do_transient_lakes
+   #
+   # Assumes the following are already set in the namelist (although it's okay
+   # for them to be unset if that will be their final state):
+   # - flanduse_timeseries
+   #
+   # NOTE(wjs, 2020-08-23) I based this function on setup_logic_do_transient_crops. I'm
+   # not sure if all of the checks here are truly important for transient lakes (in
+   # particular, my guess is that collapse_urban could probably be done with transient
+   # lakes - as well as transient pfts and transient crops for that matter), but some of
+   # the checks probably are needed, and it seems best to keep transient lakes consistent
+   # with other transient areas in this respect.
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+   my $var = 'do_transient_lakes';
+
+   # Start by assuming a default value of '.true.'. Then check a number of
+   # conditions under which do_transient_lakes cannot be true. Under these
+   # conditions: (1) set default value to '.false.'; (2) make sure that the
+   # value is indeed false (e.g., that the user didn't try to set it to true).
+
+   my $default_val = ".true.";
+
+   # cannot_be_true will be set to a non-empty string in any case where
+   # do_transient_lakes should not be true; if it turns out that
+   # do_transient_lakes IS true in any of these cases, a fatal error will be
+   # generated
+   my $cannot_be_true = "";
+
+   my $n_dom_pfts = $nl->get_value( 'n_dom_pfts' );
+   my $n_dom_landunits = $nl->get_value( 'n_dom_landunits' );
+   my $toosmall_soil = $nl->get_value( 'toosmall_soil' );
+   my $toosmall_crop = $nl->get_value( 'toosmall_crop' );
+   my $toosmall_glacier = $nl->get_value( 'toosmall_glacier' );
+   my $toosmall_lake = $nl->get_value( 'toosmall_lake' );
+   my $toosmall_wetland = $nl->get_value( 'toosmall_wetland' );
+   my $toosmall_urban = $nl->get_value( 'toosmall_urban' );
+
+   if (string_is_undef_or_empty($nl->get_value('flanduse_timeseries'))) {
+      $cannot_be_true = "$var can only be set to true when running a transient case (flanduse_timeseries non-blank)";
+   }
+
+   if (!$cannot_be_true) {
+      # Note that, if the variable cannot be true, we don't call add_default
+      # - so that we don't clutter up the namelist with variables that don't
+      # matter for this case
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, val=>$default_val);
+   }
+
+   # Make sure the value is false when it needs to be false - i.e., that the
+   # user hasn't tried to set a true value at an inappropriate time.
+
+   if (&value_is_true($nl->get_value($var)) && $cannot_be_true) {
+      $log->fatal_error($cannot_be_true);
+   }
+
+   # if do_transient_lakes is .true. and any of these (n_dom_* or toosmall_*)
+   # are > 0 or collapse_urban = .true., or vars_1dwt_w_time = .false., then give fatal error
+   if (&value_is_true($nl->get_value($var))) {
+      if (&value_is_true($nl->get_value('collapse_urban'))) {
+         $log->fatal_error("$var cannot be combined with collapse_urban");
+      } elsif (&value_is_true($nl->get_value('use_hillslope'))) {
+         $log->fatal_error("$var cannot be combined with use_hillslope");
+      }
+      if ($n_dom_pfts > 0 || $n_dom_landunits > 0 || $toosmall_soil > 0 || $toosmall_crop > 0 || $toosmall_glacier > 0 || $toosmall_lake > 0 || $toosmall_wetland > 0 || $toosmall_urban > 0) {
+         $log->fatal_error("$var cannot be combined with any of the of the following > 0: n_dom_pfts > 0, n_dom_landunit > 0, toosmall_soil > 0._r8, toosmall_crop > 0._r8, toosmall_glacier > 0._r8, toosmall_lake > 0._r8, toosmall_wetland > 0._r8, toosmall_urban > 0._r8");
       }
 
-      if (!$cannot_be_true) {
-         # Note that, if the variable cannot be true, we don't call add_default
-         # - so that we don't clutter up the namelist with variables that don't
-         # matter for this case
-         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, val=>$default_val);
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'vars_1dwt_w_time',
+               'do_transient_lakes'=>$nl_flags->{'do_transient_lakes'});
+      if (!&value_is_true($nl->get_value('vars_1dwt_w_time'))) {
+        $log->fatal_error("vars_1dwt_w_time cannot be .false. if do_transient_lakes is .true.");
+      }
+   }
+}
+
+sub setup_logic_do_transient_urban {
+   #
+   # Set do_transient_urban default value, and perform error checking on do_transient_urban
+   #
+   # Assumes the following are already set in the namelist (although it's okay
+   # for them to be unset if that will be their final state):
+   # - flanduse_timeseries
+   #
+   # NOTE(kwo, 2021-08-11) I based this function on setup_logic_do_transient_lakes.
+   # As in NOTE(wjs, 2020-08-23) I'm not sure if all of the checks here are truly important
+   # for transient urban (in particular, my guess is that collapse_urban could probably be done with transient
+   # urban - as well as transient pfts and transient crops for that matter), but some of
+   # the checks probably are needed, and it seems best to keep transient urban consistent
+   # with other transient areas in this respect.
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+   my $var = 'do_transient_urban';
+
+   # Start by assuming a default value of '.true.'. Then check a number of
+   # conditions under which do_transient_urban cannot be true. Under these
+   # conditions: (1) set default value to '.false.'; (2) make sure that the
+   # value is indeed false (e.g., that the user didn't try to set it to true).
+
+   my $default_val = ".true.";
+
+   # cannot_be_true will be set to a non-empty string in any case where
+   # do_transient_urban should not be true; if it turns out that
+   # do_transient_urban IS true in any of these cases, a fatal error will be
+   # generated
+   my $cannot_be_true = "";
+
+   my $n_dom_pfts = $nl->get_value( 'n_dom_pfts' );
+   my $n_dom_landunits = $nl->get_value( 'n_dom_landunits' );
+   my $toosmall_soil = $nl->get_value( 'toosmall_soil' );
+   my $toosmall_crop = $nl->get_value( 'toosmall_crop' );
+   my $toosmall_glacier = $nl->get_value( 'toosmall_glacier' );
+   my $toosmall_lake = $nl->get_value( 'toosmall_lake' );
+   my $toosmall_wetland = $nl->get_value( 'toosmall_wetland' );
+   my $toosmall_urban = $nl->get_value( 'toosmall_urban' );
+
+   if (string_is_undef_or_empty($nl->get_value('flanduse_timeseries'))) {
+      $cannot_be_true = "$var can only be set to true when running a transient case (flanduse_timeseries non-blank)";
+   }
+
+   if (!$cannot_be_true) {
+      # Note that, if the variable cannot be true, we don't call add_default
+      # - so that we don't clutter up the namelist with variables that don't
+      # matter for this case
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, val=>$default_val);
+   }
+
+   # Make sure the value is false when it needs to be false - i.e., that the
+   # user hasn't tried to set a true value at an inappropriate time.
+
+   if (&value_is_true($nl->get_value($var)) && $cannot_be_true) {
+      $log->fatal_error($cannot_be_true);
+   }
+
+   # if do_transient_urban is .true. and any of these (n_dom_* or toosmall_*)
+   # are > 0 or collapse_urban = .true., or vars_1dwt_w_time = .false., then give fatal error
+   if (&value_is_true($nl->get_value($var))) {
+      if (&value_is_true($nl->get_value('collapse_urban'))) {
+         $log->fatal_error("$var cannot be combined with collapse_urban");
+      } elsif (&value_is_true($nl->get_value('use_hillslope'))) {
+         $log->fatal_error("$var cannot be combined with use_hillslope");
+      }
+      if ($n_dom_pfts > 0 || $n_dom_landunits > 0 || $toosmall_soil > 0 || $toosmall_crop > 0 || $toosmall_glacier > 0 || $toosmall_lake > 0 || $toosmall_wetland > 0 || $toosmall_urban > 0) {
+         $log->fatal_error("$var cannot be combined with any of the of the following > 0: n_dom_pfts > 0, n_dom_landunit > 0, toosmall_soil > 0._r8, toosmall_crop > 0._r8, toosmall_glacier > 0._r8, toosmall_lake > 0._r8, toosmall_wetland > 0._r8, toosmall_urban > 0._r8");
       }
 
-      # Make sure the value is false when it needs to be false - i.e., that the
-      # user hasn't tried to set a true value at an inappropriate time.
-
-      if (&value_is_true($nl->get_value($var)) && $cannot_be_true) {
-         $log->fatal_error($cannot_be_true);
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'vars_1dwt_w_time',
+               'do_transient_urban'=>$nl_flags->{'do_transient_urban'});
+      if (!&value_is_true($nl->get_value('vars_1dwt_w_time'))) {
+        $log->fatal_error("vars_1dwt_w_time cannot be .false. if do_transient_urban is .true.");
       }
-
    }
 }
 
@@ -2585,65 +3163,116 @@ sub setup_logic_do_harvest {
    # - use_cn
    # - use_fates
    #
-   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
    my $var = 'do_harvest';
 
-   if ($physv->as_long() >= $physv->as_long("clm4_5")) {
-      # Start by assuming a default value of '.true.'. Then check a number of
-      # conditions under which do_harvest cannot be true. Under these
-      # conditions: (1) set default value to '.false.'; (2) make sure that the
-      # value is indeed false (e.g., that the user didn't try to set it to true).
+   # Start by assuming a default value of '.true.'. Then check a number of
+   # conditions under which do_harvest cannot be true. Under these
+   # conditions: (1) set default value to '.false.'; (2) make sure that the
+   # value is indeed false (e.g., that the user didn't try to set it to true).
 
-      my $default_val = ".true.";
+   my $default_val = ".true.";
 
-      # cannot_be_true will be set to a non-empty string in any case where
-      # do_harvest should not be true; if it turns out that do_harvest IS true
-      # in any of these cases, a fatal error will be generated
-      my $cannot_be_true = "";
+   # cannot_be_true will be set to a non-empty string in any case where
+   # do_harvest should not be true; if it turns out that do_harvest IS true
+   # in any of these cases, a fatal error will be generated
+   my $cannot_be_true = "";
 
       if (string_is_undef_or_empty($nl->get_value('flanduse_timeseries'))) {
          $cannot_be_true = "$var can only be set to true when running a transient case (flanduse_timeseries non-blank)";
       }
+
       elsif (!&value_is_true($nl->get_value('use_cn'))) {
-         $cannot_be_true = "$var can only be set to true when running with CN (use_cn = true)";
-      }
-      elsif (&value_is_true($nl->get_value('use_fates'))) {
-         $cannot_be_true = "$var currently doesn't work with ED";
+         $cannot_be_true = "$var can only be set to true when running with CN.  Please set use_cn to true.";
       }
 
       if ($cannot_be_true) {
          $default_val = ".false.";
       }
 
-      if (!$cannot_be_true) {
-         # Note that, if the variable cannot be true, we don't call add_default
-         # - so that we don't clutter up the namelist with variables that don't
-         # matter for this case
-         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, val=>$default_val);
-      }
+   if (!$cannot_be_true) {
+      # Note that, if the variable cannot be true, we don't call add_default
+      # - so that we don't clutter up the namelist with variables that don't
+      # matter for this case
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, val=>$default_val);
+   }
 
-      # Make sure the value is false when it needs to be false - i.e., that the
-      # user hasn't tried to set a true value at an inappropriate time.
+   # Make sure the value is false when it needs to be false - i.e., that the
+   # user hasn't tried to set a true value at an inappropriate time.
 
-      if (&value_is_true($nl->get_value($var)) && $cannot_be_true) {
-         $log->fatal_error($cannot_be_true);
-      }
-
+   if (&value_is_true($nl->get_value($var)) && $cannot_be_true) {
+      $log->fatal_error($cannot_be_true);
    }
 }
 
 #-------------------------------------------------------------------------------
 
-sub setup_logic_spinup {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+sub setup_logic_do_grossunrep {
+   #
+   # Set do_grossunrep default value, and perform error checking on do_grossunrep
+   #
+   # Assumes the following are already set in the namelist (although it's okay
+   # for them to be unset if that will be their final state):
+   # - flanduse_timeseries
+   # - use_cn
+   # - use_fates
+   #
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5")) {
-    if ( $nl_flags->{'bgc_mode'} eq "sp" && defined($nl->get_value('override_bgc_restart_mismatch_dump'))) {
-      $log->fatal_error("CN must be on if override_bgc_restart_mismatch_dump is set.");
-    }
+   my $var = 'do_grossunrep';
+
+   # Start by assuming a default value of '.false.'. Then check a number of
+   # conditions under which do_grossunrep cannot be true. Under these
+   # conditions: (1) set default value to '.false.' again; (2) make sure that the
+   # value is indeed false (e.g., that the user didn't try to set it to true).
+   # Ideally the default value would be set in namelist_defaults
+
+   my $default_val = ".false.";
+
+   # cannot_be_true will be set to a non-empty string in any case where
+   # do_grossunrep should not be true; if it turns out that do_grossunrep IS true
+   # in any of these cases, a fatal error will be generated
+   my $cannot_be_true = "";
+
+   if (string_is_undef_or_empty($nl->get_value('flanduse_timeseries'))) {
+      $cannot_be_true = "$var can only be set to true when running a transient case (flanduse_timeseries non-blank)";
+   }
+   elsif (&value_is_true($nl->get_value('use_fates'))) {
+      $cannot_be_true = "$var currently doesn't work with FATES";
+   }
+   elsif (!&value_is_true($nl->get_value('use_cn'))) {
+      $cannot_be_true = "$var can only be set to true when running with CN (use_cn = true)";
+   }
+
+   if ($cannot_be_true) {
+      $default_val = ".false.";
+   }
+
+   if (!$cannot_be_true) {
+      # Note that, if the variable cannot be true, we don't call add_default
+      # - so that we don't clutter up the namelist with variables that don't
+      # matter for this case
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, val=>$default_val);
+   }
+
+   # Make sure the value is false when it needs to be false - i.e., that the
+   # user hasn't tried to set a true value at an inappropriate time.
+
+   if (&value_is_true($nl->get_value($var)) && $cannot_be_true) {
+      $log->fatal_error($cannot_be_true);
+   }
+
+}
+
+#-------------------------------------------------------------------------------
+sub setup_logic_spinup {
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  if ( $nl_flags->{'bgc_mode'} eq "sp" && defined($nl->get_value('override_bgc_restart_mismatch_dump'))) {
+     $log->fatal_error("CN must be on if override_bgc_restart_mismatch_dump is set.");
   }
-  if ( $nl_flags->{'clm_accelerated_spinup'} eq "on" ) {
+  if ( $nl_flags->{'clm_accelerated_spinup'} =~ /on|sasu/ ) {
      foreach my $var ( "hist_nhtfrq", "hist_fincl1", "hist_empty_htapes", "hist_mfilt" ) {
          add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
                      $var, use_cn=>$nl_flags->{'use_cn'}, use_fates=>$nl_flags->{'use_fates'},
@@ -2657,17 +3286,26 @@ sub setup_logic_spinup {
 sub setup_logic_bgc_shared {
   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5")) {
-    if ( $nl_flags->{'bgc_mode'} ne "sp" ) {
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'constrain_stress_deciduous_onset', 'phys'=>$physv->as_string() );
-    }
-    # FIXME(bja, 201606) the logic around fates / bgc_mode /
-    # use_century_decomp is confusing and messed up. This is a hack
-    # workaround.
-    if ( &value_is_true($nl_flags->{'use_century_decomp'}) ) {
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'decomp_depth_efolding', 'phys'=>$physv->as_string() );
-    }
+  if ( $nl_flags->{'bgc_mode'} ne "sp" ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'constrain_stress_deciduous_onset', 'phys'=>$physv->as_string() );
+  }
+}
 
+#-------------------------------------------------------------------------------
+
+sub setup_logic_cnphenology {
+  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+
+  my @list  = (  "onset_thresh_depends_on_veg", "min_critical_dayl_method" );
+  foreach my $var ( @list ) {
+    if (  &value_is_true($nl_flags->{'use_cn'}) ) {
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+                   'phys'=>$physv->as_string(), 'use_cn'=>$nl_flags->{'use_cn'} );
+    } else {
+       if ( defined($nl->get_value($var)) ) {
+          $log->fatal_error("$var should only be set if use_cn is on");
+       }
+    }
   }
 }
 
@@ -2677,31 +3315,32 @@ sub setup_logic_supplemental_nitrogen {
   #
   # Supplemental Nitrogen for prognostic crop cases
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   if ( $nl_flags->{'bgc_mode'} ne "sp" && $nl_flags->{'bgc_mode'} ne "fates" && &value_is_true($nl_flags->{'use_crop'}) ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
-                'suplnitro', 'use_cn'=>$nl_flags->{'use_cn'}, 'use_crop'=>$nl_flags->{'use_crop'});
-  }
+      # If this is non-fates, non-sp and crop is active
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
+		  'suplnitro', 'use_cn'=>$nl_flags->{'use_cn'}, 'use_crop'=>$nl_flags->{'use_crop'});
 
+  } elsif ( $nl_flags->{'bgc_mode'} eq "fates" && not &value_is_true( $nl_flags->{'use_fates_sp'})  ) {
+      # Or... if its fates but not fates-sp
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
+		  'suplnitro', 'use_fates'=>$nl_flags->{'use_fates'});
+  }
   #
   # Error checking for suplnitro
   #
   my $suplnitro = $nl->get_value('suplnitro');
   if ( defined($suplnitro) ) {
     if ( $nl_flags->{'bgc_mode'} eq "sp" ) {
-      $log->fatal_error("supplemental Nitrogen (suplnitro) is set, but neither CN nor CNDV is active!");
+      $log->fatal_error("supplemental Nitrogen (suplnitro) is set, but neither CN nor CNDV nor FATES is active!");
     }
     if ( ! &value_is_true($nl_flags->{'use_crop'}) && $suplnitro =~ /PROG_CROP_ONLY/i ) {
       $log->fatal_error("supplemental Nitrogen is set to run over prognostic crops, but prognostic crop is NOT active!");
     }
 
     if ( $suplnitro =~ /ALL/i ) {
-      if ( $physv->as_long() == $physv->as_long("clm4_0") && $nl_flags->{'spinup'} ne "normal" ) {
-        $log->fatal_error("There is no need to use a spinup mode when supplemental Nitrogen is on for all PFT's, as these modes spinup Nitrogen\n" .
-                    "when spinup != normal you can NOT set supplemental Nitrogen (suplnitro) to ALL");
-      }
-      if ( $physv->as_long() >= $physv->as_long("clm4_5") && $nl_flags->{'bgc_spinup'} ne "off" ) {
+      if ( $nl_flags->{'bgc_spinup'} eq "on" && $nl_flags->{'bgc_mode'} ne "fates" ) {
         $log->warning("There is no need to use a bgc_spinup mode when supplemental Nitrogen is on for all PFT's, as these modes spinup Nitrogen" );
       }
     }
@@ -2714,20 +3353,18 @@ sub setup_logic_hydrology_params {
   #
   # Logic for hydrology parameters
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5")) {
-     my $lower = $nl->get_value( 'lower_boundary_condition'  );
-     my $var   = "baseflow_scalar";
-     if ( $lower == 1 || $lower == 2 ) {
-        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
-                    $var, 'lower_boundary_condition' => $lower );
-     }
-     my $val   = $nl->get_value( $var );
-     if ( defined($val) ) {
-        if ( $lower != 1 && $lower != 2 ) {
-           $log->fatal_error("baseflow_scalar is only used for lower_boundary_condition of flux or zero-flux");
-        }
+  my $lower = $nl->get_value( 'lower_boundary_condition'  );
+  my $var   = "baseflow_scalar";
+  if ( $lower == 1 || $lower == 2 ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
+                 $var, 'lower_boundary_condition' => $lower );
+  }
+  my $val   = $nl->get_value( $var );
+  if ( defined($val) ) {
+     if ( $lower != 1 && $lower != 2 ) {
+        $log->fatal_error("baseflow_scalar is only used for lower_boundary_condition of flux or zero-flux");
      }
   }
 }
@@ -2735,25 +3372,54 @@ sub setup_logic_hydrology_params {
 #-------------------------------------------------------------------------------
 
 sub setup_logic_irrigation_parameters {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5")) {
-     my $var;
-     foreach $var ("irrig_min_lai", "irrig_start_time", "irrig_length",
-                   "irrig_target_smp", "irrig_depth", "irrig_threshold_fraction",
-                   "limit_irrigation_if_rof_enabled") {
-        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
-     }
+  my $var;
+  foreach $var ("irrig_min_lai", "irrig_start_time", "irrig_length",
+                "irrig_target_smp", "irrig_depth", "irrig_threshold_fraction",
+                "limit_irrigation_if_rof_enabled","use_groundwater_irrigation",
+                "irrig_method_default") {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
+  }
 
-     $var = "irrig_river_volume_threshold";
-     if ( &value_is_true($nl->get_value("limit_irrigation_if_rof_enabled")) ) {
-        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
-     } else {
-        if (defined($nl->get_value($var))) {
-           $log->fatal_error("$var can only be set if limit_irrigation_if_rof_enabled is true");
-        }
+  if ( &value_is_true($nl->get_value('use_groundwater_irrigation')) &&
+       ! &value_is_true($nl->get_value('limit_irrigation_if_rof_enabled'))) {
+     $log->fatal_error("use_groundwater_irrigation only makes sense if limit_irrigation_if_rof_enabled is set. (If limit_irrigation_if_rof_enabled is .false., then groundwater extraction will never be invoked.)")
+  }
+
+  my $lower = $nl->get_value( 'lower_boundary_condition' );
+  if ( ($lower == 3 || $lower == 4) && (&value_is_true($nl->get_value( 'use_groundwater_irrigation' ))) ) {
+     $log->fatal_error("use_groundwater_irrigation can only be used when lower_boundary_condition is NOT 3 or 4");
+  }
+
+  $var = "irrig_river_volume_threshold";
+  if ( &value_is_true($nl->get_value("limit_irrigation_if_rof_enabled")) ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
+  } else {
+     if (defined($nl->get_value($var))) {
+        $log->fatal_error("$var can only be set if limit_irrigation_if_rof_enabled is true");
      }
   }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_surfacealbedo {
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snowveg_affects_radiation' );
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_water_tracers {
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+   my $var;
+   foreach $var ("enable_water_tracer_consistency_checks",
+                 "enable_water_isotopes") {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
+   }
 }
 
 #-------------------------------------------------------------------------------
@@ -2765,8 +3431,7 @@ sub setup_logic_nitrif_params {
   my ($nl_flags, $definition, $defaults, $nl) = @_;
 
   if ( !  &value_is_true($nl_flags->{'use_nitrif_denitrif'}) ) {
-    my @vars = ( "k_nitr_max", "denitrif_respiration_coefficient", "denitrif_respiration_exponent",
-                 "denitrif_nitrateconc_coefficient", "denitrif_nitrateconc_exponent" );
+    my @vars = ( "k_nitr_max", "denitrif_respiration_coefficient", "denitrif_respiration_exponent");
     foreach my $var ( @vars ) {
        if ( defined($nl->get_value( $var ) ) ) {
          $log->fatal_error("$var is only used when use_nitrif_denitrif is turned on");
@@ -2777,54 +3442,67 @@ sub setup_logic_nitrif_params {
 
 #-------------------------------------------------------------------------------
 
+sub setup_logic_mineral_nitrogen_dynamics {
+  #
+  # Logic for mineral_nitrogen_dynamics
+  #
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  my @vars = ( "freelivfix_slope_wet", "freelivfix_intercept", "nfix_method" );
+  if (  &value_is_true($nl_flags->{'use_cn'}) && &value_is_true($nl->get_value('use_fun')) ) {
+    foreach my $var ( @vars ) {
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+                'use_cn'=>$nl_flags->{'use_cn'}, 'use_fun'=>$nl->get_value('use_fun') );
+    }
+  } else {
+    foreach my $var ( @vars ) {
+       if ( defined($nl->get_value( $var ) ) ) {
+         $log->fatal_error("$var is only used when use_cn and use_fun are both turned on");
+       }
+    }
+  }
+
+}
+
+
+#-------------------------------------------------------------------------------
+
 sub setup_logic_hydrology_switches {
   #
   # Check on Switches for hydrology
   #
-  my ($nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  my $subgrid    = $nl->get_value('subgridflag' );
-  my $origflag   = $nl->get_value('origflag'    );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_subgrid_fluxes');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_cover_fraction_method');
+  my $subgrid    = $nl->get_value('use_subgrid_fluxes' );
   my $h2osfcflag = $nl->get_value('h2osfcflag'  );
-  if ( $origflag == 1 && $subgrid == 1 ) {
-    $log->fatal_error("if origflag is ON, subgridflag can NOT also be on!");
+  my $scf_method = $nl->get_value('snow_cover_fraction_method');
+  if ( $h2osfcflag == 1 && ! &value_is_true($subgrid) ) {
+    $log->fatal_error("if h2osfcflag is ON, use_subgrid_fluxes can NOT be off!");
   }
-  if ( $h2osfcflag == 1 && $subgrid != 1 ) {
-    $log->fatal_error("if h2osfcflag is ON, subgridflag can NOT be off!");
-  }
-  # These should NOT be set for CLM5.0 and beyond
-  if ( $physv->as_long() > $physv->as_long("clm4_5") ) {
-     foreach my $var ( "origflag", "h2osfcflag", "oldfflag" ) {
-        my $val = $nl->get_value($var);
-        if ( defined($val) ) {
-           $log->fatal_error( "ERROR:: $var=$val is deprecated and can only be used with CLM4.5" );
-        }
-     }
+  if ( remove_leading_and_trailing_quotes($scf_method) eq 'NiuYang2007' && &value_is_true($subgrid) ) {
+     $log->fatal_error("snow_cover_fraction_method NiuYang2007 is incompatible with use_subgrid_fluxes");
   }
   # Test bad configurations
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-     my $lower   = $nl->get_value( 'lower_boundary_condition'  );
-     my $use_vic = $nl->get_value( 'use_vichydro'              );
-     my $use_bed = $nl->get_value( 'use_bedrock'               );
-     my $soilmtd = $nl->get_value( 'soilwater_movement_method' );
-     if ( defined($soilmtd) && defined($lower) && $soilmtd == 0 && $lower != 4 ) {
-         $log->fatal_error( "If soil water movement method is zeng-decker -- lower_boundary_condition can only be aquifer" );
-     }
-     if ( defined($soilmtd) && defined($lower) && $soilmtd == 1 && $lower == 4 ) {
-         $log->fatal_error( "If soil water movement method is adaptive -- lower_boundary_condition can NOT be aquifer" );
-     }
-     if ( defined($use_bed) && defined($lower) && (&value_is_true($use_bed)) && $lower != 2 ) {
-        $log->fatal_error( "If use_bedrock is on -- lower_boundary_condition can only be flux" );
-     }
-     if ( defined($use_vic) && defined($lower) && (&value_is_true($use_vic)) && $lower != 3 && $lower != 4) {
-        $log->fatal_error( "If use_vichydro is on -- lower_boundary_condition can only be table or aquifer" );
-     }
-     if ( defined($origflag) && defined($use_vic) && (&value_is_true($use_vic)) && $origflag == 1 ) {
-        $log->fatal_error( "If use_vichydro is on -- origflag can NOT be equal to 1" );
-     }
-     if ( defined($h2osfcflag) && defined($lower) && $h2osfcflag == 0 && $lower != 4 ) {
-        $log->fatal_error( "If h2osfcflag is 0 lower_boundary_condition can only be aquifer" );
-     }
+  my $lower   = $nl->get_value( 'lower_boundary_condition'  );
+  my $use_vic = $nl_flags->{'use_vichydro'};
+  my $use_bed = $nl->get_value( 'use_bedrock'               );
+  my $soilmtd = $nl->get_value( 'soilwater_movement_method' );
+  if ( defined($soilmtd) && defined($lower) && $soilmtd == 0 && $lower != 4 ) {
+     $log->fatal_error( "If soil water movement method is zeng-decker -- lower_boundary_condition can only be aquifer" );
+  }
+  if ( defined($soilmtd) && defined($lower) && $soilmtd == 1 && $lower == 4 ) {
+     $log->fatal_error( "If soil water movement method is adaptive -- lower_boundary_condition can NOT be aquifer" );
+  }
+  if ( defined($use_bed) && defined($lower) && (&value_is_true($use_bed)) && $lower != 2 ) {
+     $log->fatal_error( "If use_bedrock is on -- lower_boundary_condition can only be flux" );
+  }
+  if ( defined($use_vic) && defined($lower) && (&value_is_true($use_vic)) && $lower != 3 && $lower != 4) {
+     $log->fatal_error( "If use_vichydro is on -- lower_boundary_condition can only be table or aquifer" );
+  }
+  if ( defined($h2osfcflag) && defined($lower) && $h2osfcflag == 0 && $lower != 4 ) {
+     $log->fatal_error( "If h2osfcflag is 0 lower_boundary_condition can only be aquifer" );
   }
 }
 
@@ -2839,16 +3517,12 @@ sub setup_logic_methane {
   if ( &value_is_true($nl_flags->{'use_lch4'}) ) {
     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'finundation_method',
                 'use_cn'=>$nl_flags->{'use_cn'}, 'use_fates'=>$nl_flags->{'use_fates'} );
-    #
-    # Get resolution to read streams file for
-    #
     my $finundation_method = remove_leading_and_trailing_quotes($nl->get_value('finundation_method' ));
-    if ( $finundation_method eq "TWS_inversion" ) {
-       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'finundation_res', 
-                'finundation_method'=>$finundation_method );
-       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_ch4finundated', 
-                'finundation_method'=>$finundation_method,
-                'finundation_res'=>$nl->get_value('finundation_res') );
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_ch4finundated',
+             'finundation_method'=>$finundation_method);
+    if ($opts->{'driver'} eq "nuopc" ) {
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_meshfile_ch4finundated',
+                    'finundation_method'=>$finundation_method);
     }
     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_aereoxid_prog',
                 'use_cn'=>$nl_flags->{'use_cn'}, 'use_fates'=>$nl_flags->{'use_fates'} );
@@ -2878,13 +3552,6 @@ sub setup_logic_methane {
         $log->fatal_error("lake_decomp_fact set without allowlakeprod=.true.");
       }
     }
-    my $anoxia = $nl->get_value('anoxia');
-    if ( ! defined($anoxia) ||
-         (defined($anoxia) && ! &value_is_true($anoxia)) ) {
-      if ( defined($nl->get_value('anoxia_wtsat')) ) {
-        $log->fatal_error("anoxia_wtsat set without anoxia=.true.");
-      }
-    }
     my $pftspec_rootprof = $nl->get_value('pftspecific_rootingprofile');
     if ( ! defined($pftspec_rootprof) ||
          (defined($pftspec_rootprof) && &value_is_true($pftspec_rootprof) ) ) {
@@ -2893,11 +3560,15 @@ sub setup_logic_methane {
       }
     }
   } else {
-    my @vars = ( "allowlakeprod", "anoxia", "anoxia_wtsat", "pftspecific_rootingprofile" );
+    my @vars = ( "allowlakeprod", "anoxia", "pftspecific_rootingprofile" );
     foreach my $var ( @vars ) {
       if ( defined($nl->get_value($var)) ) {
         $log->fatal_error("$var set without methane model configuration on (use_lch4)");
       }
+    }
+    my $var = "use_nitrif_denitrif";
+    if ( (! &value_is_true( $nl_flags->{'use_fates'} ) ) && &value_is_true($nl->get_value($var)) ) {
+       $log->warning("methane is off (use_lch4=FALSE), but $var is TRUE, both need to be on, unless FATES is also on" );
     }
   }
 } # end methane
@@ -2910,35 +3581,23 @@ sub setup_logic_dynamic_plant_nitrogen_alloc {
   #
   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") &&
-       &value_is_true($nl_flags->{'use_cn'}) ) {
+  if ( &value_is_true($nl_flags->{'use_cn'}) ) {
     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_flexibleCN',
                 'phys'=>$physv->as_string(), 'use_cn'=>$nl_flags->{'use_cn'} );
     $nl_flags->{'use_flexibleCN'} = $nl->get_value('use_flexibleCN');
+    if ( &value_is_true($nl->get_value('use_fun') ) && not &value_is_true( $nl_flags->{'use_flexibleCN'}) ) {
+       $log->warning("FUN has NOT been extensively tested without use_flexibleCN on, so could result in failures or unexpected results" );
+    }
 
     if ( &value_is_true($nl_flags->{'use_flexibleCN'}) ) {
       # TODO(bja, 2015-04) make this depend on > clm 5.0 and bgc mode at some point.
       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'MM_Nuptake_opt',
-                  'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'downreg_opt',
-                  'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'plant_ndemand_opt',
-                  'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'substrate_term_opt',
-                  'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'nscalar_opt',
-                  'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'temp_scalar_opt',
                   'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'CNratio_floating',
                   'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'reduce_dayl_factor',
                   'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'vcmax_opt',
-                  'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'CN_residual_opt',
-                  'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'CN_partition_opt',
                   'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'CN_evergreen_phenology_opt',
                   'use_flexibleCN'=>$nl_flags->{'use_flexibleCN'} );
@@ -2948,11 +3607,31 @@ sub setup_logic_dynamic_plant_nitrogen_alloc {
         $log->fatal_error("carbon_resp_opt should NOT be set to 1 when FUN is also on");
       }
     }
-  } elsif ( $physv->as_long() >= $physv->as_long("clm4_5") && ! &value_is_true($nl_flags->{'use_cn'}) ) {
+  } else {
      if ( &value_is_true($nl->get_value('use_flexibleCN')) ) {
         $log->fatal_error("use_flexibleCN can ONLY be set if CN is on");
      }
   }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_o3_veg_stress_method {
+  #
+  # Ozone vegetation stress method
+  #
+  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+
+  my $var = 'o3_veg_stress_method';
+
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var );
+
+  my $val = $nl->get_value($var);
+
+  if (remove_leading_and_trailing_quotes($val) eq "stress_falk" && not (&value_is_true($nl_flags->{'use_luna'})) ) {
+    $log->fatal_error(" use_luna=.true. is required for $var='stress_falk'.");
+  }
+
 }
 
 #-------------------------------------------------------------------------------
@@ -2963,37 +3642,57 @@ sub setup_logic_luna {
   #
   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_luna',
-                'phys'=>$physv->as_string(), 'use_cn'=>$nl_flags->{'use_cn'}, 'use_fates'=>$nl_flags->{'use_fates'},
-                'use_nitrif_denitrif'=>$nl_flags->{'use_nitrif_denitrif'} );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_luna',
+              'phys'=>$physv->as_string(), 'use_cn'=>$nl_flags->{'use_cn'}, 'use_fates'=>$nl_flags->{'use_fates'},
+              'use_nitrif_denitrif'=>$nl_flags->{'use_nitrif_denitrif'} );
 
-    if ( &value_is_true( $nl_flags->{'use_cn'} ) ) {
-       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_nguardrail',
-                     'use_cn'=>$nl_flags->{'use_cn'} );
-    }
-    $nl_flags->{'use_luna'} = $nl->get_value('use_luna');
-    my $vcmax_opt= $nl->get_value('vcmax_opt');
-    # lnc_opt only applies if luna is on or for vcmax_opt=3/4
-    if ( &value_is_true( $nl_flags->{'use_luna'} ) || $vcmax_opt == 3 || $vcmax_opt == 4 ) {
-       # lnc_opt can be set for both CN on and off
-       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'lnc_opt',
-                  'use_cn'=>$nl_flags->{'use_cn'} );
-    }
-    if ( &value_is_true($nl->get_value('lnc_opt') ) && not &value_is_true( $nl_flags->{'use_cn'}) ) {
-       $log->fatal_error("Cannot turn lnc_opt to true when bgc=sp" );
-    }
-    my $var = "jmaxb1";
-    if ( $physv->as_long() >= $physv->as_long("clm5_0") && &value_is_true( $nl_flags->{'use_luna'} ) ) {
-       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
-                     'use_luna'=>$nl_flags->{'use_luna'} );
-    }
-    my $val = $nl->get_value($var);
-    if ( $physv->as_long() >= $physv->as_long("clm4_5") && ! &value_is_true( $nl_flags->{'use_luna'} ) ) {
-       if ( defined($val) ) {
-          $log->fatal_error("Cannot set $var when use_luna is NOT on" );
-       }
-    }
+  if ( &value_is_true( $nl_flags->{'use_cn'} ) ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_nguardrail',
+                 'use_cn'=>$nl_flags->{'use_cn'} );
+  }
+  $nl_flags->{'use_luna'} = $nl->get_value('use_luna');
+
+  # LUNA can NOT be on with FATES
+  if ( &value_is_true( $nl_flags->{'use_luna'} ) && &value_is_true( $nl_flags->{'use_fates'} )) {
+     $log->fatal_error("Cannot turn use_luna to true when bgc=fates" );
+  }
+
+  my $vcmax_opt= $nl->get_value('vcmax_opt');
+  # lnc_opt only applies if luna is on or for vcmax_opt=3/4
+  if ( &value_is_true( $nl_flags->{'use_luna'} ) || $vcmax_opt == 3 || $vcmax_opt == 4 ) {
+     # lnc_opt can be set for both CN on and off
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'lnc_opt',
+                 'use_cn'=>$nl_flags->{'use_cn'} );
+  }
+  if ( &value_is_true($nl->get_value('lnc_opt') ) && not &value_is_true( $nl_flags->{'use_cn'}) ) {
+     $log->fatal_error("Cannot turn lnc_opt to true when bgc=sp" );
+  }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_hillslope {
+  #
+  # Hillslope model
+  #
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_hillslope' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'downscale_hillslope_meteorology' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'hillslope_head_gradient_method' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'hillslope_transmissivity_method' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'hillslope_pft_distribution_method' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'hillslope_soil_profile_method' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_hillslope_routing', 'use_hillslope'=>$nl_flags->{'use_hillslope'} );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'hillslope_fsat_equals_zero', 'use_hillslope'=>$nl_flags->{'use_hillslope'} );
+  my $use_hillslope = $nl->get_value('use_hillslope');
+  my $use_hillslope_routing = $nl->get_value('use_hillslope_routing');
+  if ( (! &value_is_true($use_hillslope)) && &value_is_true($use_hillslope_routing) ) {
+      $log->fatal_error("Cannot turn on use_hillslope_routing when use_hillslope is off\n" );
+  }
+  my $hillslope_file = $nl->get_value('hillslope_file');
+  if ( &value_is_true($use_hillslope) && ( ! defined($hillslope_file) ) ) {
+    $log->fatal_error("You must provide hillslope_file if use_hillslope is .true.\n" );
   }
 }
 
@@ -3003,16 +3702,13 @@ sub setup_logic_hydrstress {
   #
   # Plant hydraulic stress model
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    # TODO(kwo, 2015-09) make this depend on > clm 5.0 at some point.
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_hydrstress',
-                'use_fates'=>$nl_flags->{'use_fates'} );
-    $nl_flags->{'use_hydrstress'} = $nl->get_value('use_hydrstress');
-    if ( &value_is_true( $nl_flags->{'use_fates'} ) && &value_is_true( $nl_flags->{'use_hydrstress'} ) ) {
-       $log->fatal_error("Cannot turn use_hydrstress on when use_fates is on" );
-    }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_hydrstress',
+              'configuration'=>$nl_flags->{'configuration'}, 'use_fates'=>$nl_flags->{'use_fates'} );
+  $nl_flags->{'use_hydrstress'} = $nl->get_value('use_hydrstress');
+  if ( &value_is_true( $nl_flags->{'use_fates'} ) && &value_is_true( $nl_flags->{'use_hydrstress'} ) ) {
+     $log->fatal_error("Cannot turn use_hydrstress on when use_fates is on" );
   }
 }
 
@@ -3022,13 +3718,72 @@ sub setup_logic_fertilizer {
   #
   # Flags to control fertilizer application
   #
-   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-   if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-     $nl_flags->{'use_crop'} = $nl->get_value('use_crop');
-     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_fertilizer',
-     'use_crop'=>$nl_flags->{'use_crop'} );
-  }
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_fertilizer',
+               'use_crop'=>$nl_flags->{'use_crop'} );
+   my $use_fert = $nl->get_value('use_fertilizer');
+   if ( (! &value_is_true($nl_flags->{'use_crop'})) && &value_is_true($use_fert) ) {
+      $log->fatal_error("use_ferilizer can NOT be on without prognostic crop\n" );
+   }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_fan {
+  #
+  # Flags to control FAN (Flow of Agricultural Nitrogen) nitrogen deposition (manure and fertilizer)
+  #
+   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+   my $fan_mode = $opts->{'fan'};
+
+   if ($fan_mode eq 'default') { $fan_mode = 'off'; }
+
+   if (!($fan_mode =~ /atm|soil|full|on|off/)) {
+       $log->fatal_error("fan_mode not one of atm, soil, full, on, off\n" );
+   }
+
+   if ( !($fan_mode eq 'off') ) {
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_fan',
+	          'fan_mode'=>$fan_mode );
+
+       $nl_flags->{'use_fan'} = $nl->get_value('use_fan');
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fan_nh3_to_atm',
+	          'fan_mode'=>$fan_mode);
+       $nl_flags->{'fan_nh3_to_atm'} = $nl->get_value('fan_nh3_to_atm');
+
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fan_mapalgo');
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_fan', 
+		   'sim_year'=>$nl_flags->{'sim_year'}, 'sim_year_range'=>$nl_flags->{'sim_year_range'});
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_fan', 
+		   'sim_year'=>$nl_flags->{'sim_year'}, 'sim_year_range'=>$nl_flags->{'sim_year_range'});
+       # Set align year, if first and last years are different
+       #if ( $nl->get_value('stream_year_first_fan') != $nl->get_value('stream_year_last_fan') ) {
+	   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'model_year_align_fan', 
+		   'sim_year'=>$nl_flags->{'sim_year'}, 'sim_year_range'=>$nl_flags->{'sim_year_range'});
+       #}
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_fan');
+       if ($opts->{'driver'} eq "nuopc" ) {
+          add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_meshfile_fan');
+       }
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fan_to_bgc_crop',
+		   'fan_mode'=>$fan_mode);
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fan_to_bgc_veg',
+		   'fan_mode'=>$fan_mode);
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fract_spread_grass',
+		   'fan_mode'=>$fan_mode);
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'nh4_ads_coef',
+		   'fan_mode'=>$fan_mode);
+   } else {
+       $nl_flags->{'use_fan'} = ".false.";
+   }
+   
+   if ( &value_is_true( $nl_flags->{'use_ed'} ) && &value_is_true( $nl_flags->{'use_fan'} ) ) {
+       $log->fatal_error("Cannot turn use_fan on when use_ed is on\n" );
+   }
+   if ( !&value_is_true( $nl_flags->{'use_crop'} ) && &value_is_true( $nl_flags->{'use_fan'} ) ) {
+       $log->fatal_error("Cannot turn use_fan on when use_crop is off\n" );
+   }
 }
 
 #-------------------------------------------------------------------------------
@@ -3039,32 +3794,11 @@ sub setup_logic_grainproduct {
   #
    my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
 
-   if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-     $nl_flags->{'use_crop'} = $nl->get_value('use_crop');
-     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_grainproduct',
-     'use_crop'=>$nl_flags->{'use_crop'}, 'phys'=>$physv->as_string() );
-  }
-}
-
-#-------------------------------------------------------------------------------
-
-sub setup_logic_dynamic_roots {
-  #
-  # dynamic root model
-  #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
-
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_dynroot', 'phys'=>$physv->as_string(), 'bgc_mode'=>$nl_flags->{'bgc_mode'});
-    my $use_dynroot = $nl->get_value('use_dynroot');
-    if ( &value_is_true($use_dynroot) && ($nl_flags->{'bgc_mode'} eq "sp") ) {
-      $log->fatal_error("Cannot turn dynroot mode on mode bgc=sp\n" .
-                  "Set the bgc mode to 'cn' or 'bgc'.");
-    }
-    if ( &value_is_true( $use_dynroot ) && &value_is_true( $nl_flags->{'use_hydrstress'} ) ) {
-       $log->fatal_error("Cannot turn use_dynroot on when use_hydrstress is on" );
-    }
-  } # else - not relevant in clm4_0, not part of namelist definition, will not run.
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_grainproduct',
+               'use_crop'=>$nl_flags->{'use_crop'}, 'phys'=>$physv->as_string() );
+   if ( (! &value_is_true($nl_flags->{'use_crop'})) && &value_is_true($nl->get_value('use_grainproduct') ) ) {
+      $log->fatal_error("use_grainproduct can NOT be on without prognostic crop\n" );
+   }
 }
 
 #-------------------------------------------------------------------------------
@@ -3073,63 +3807,55 @@ sub setup_logic_c_isotope {
   #
   # Error checking for C-isotope options
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_c13', 'bgc_mode'=>$nl_flags->{'bgc_mode'}, 'phys'=>$nl_flags->{'phys'});
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_c14', 'bgc_mode'=>$nl_flags->{'bgc_mode'}, 'phys'=>$nl_flags->{'phys'});
   my $use_c13 = $nl->get_value('use_c13');
   my $use_c14 = $nl->get_value('use_c14');
   if ( $nl_flags->{'bgc_mode'} ne "sp" && $nl_flags->{'bgc_mode'} ne "fates" ) {
     if ( $nl_flags->{'bgc_mode'} ne "bgc" ) {
-      if ( defined($use_c13) && &value_is_true($use_c13) ) {
+      if ( &value_is_true($use_c13) ) {
         $log->warning("use_c13 is ONLY scientifically validated with the bgc=BGC configuration" );
       }
-      if ( defined($use_c14) && &value_is_true($use_c14) ) {
+      if ( &value_is_true($use_c14) ) {
         $log->warning("use_c14 is ONLY scientifically validated with the bgc=BGC configuration" );
       }
     }
-    if ( defined($use_c14) ) {
-      if ( &value_is_true($use_c14) ) {
-        my $use_c14_bombspike = $nl->get_value('use_c14_bombspike');
-        if ( defined($use_c14_bombspike) && &value_is_true($use_c14_bombspike) ) {
-           add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'atm_c14_filename',
-                   'use_c14'=>$use_c14, 'use_cn'=>$nl_flags->{'use_cn'}, 'use_c14_bombspike'=>$nl->get_value('use_c14_bombspike') );
-        }
-      } else {
-        if ( defined($nl->get_value('use_c14_bombspike')) ||
-             defined($nl->get_value('atm_c14_filename')) ) {
-          $log->fatal_error("use_c14 is FALSE and use_c14_bombspike or atm_c14_filename set");
-        }
+    if ( &value_is_true($use_c14) ) {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_c14_bombspike', 'bgc_mode'=>$nl_flags->{'bgc_mode'}, 'phys'=>$nl_flags->{'phys'});
+      my $use_c14_bombspike = $nl->get_value('use_c14_bombspike');
+      if ( &value_is_true($use_c14_bombspike) ) {
+         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'atm_c14_filename',
+                 'use_c14'=>$use_c14, 'use_cn'=>$nl_flags->{'use_cn'}, 'use_c14_bombspike'=>$nl->get_value('use_c14_bombspike'),
+                 'ssp_rcp'=>$nl_flags->{'ssp_rcp'} );
       }
     } else {
       if ( defined($nl->get_value('use_c14_bombspike')) ||
            defined($nl->get_value('atm_c14_filename')) ) {
-        $log->fatal_error("use_c14 NOT set to .true., but use_c14_bompspike/atm_c14_filename defined.");
+        $log->fatal_error("use_c14 is FALSE and use_c14_bombspike or atm_c14_filename set");
       }
     }
-    if ( defined($use_c13) ) {
-      if ( &value_is_true($use_c13) ) {
-        my $use_c13_timeseries = $nl->get_value('use_c13_timeseries');
-        if ( defined($use_c13_timeseries) && &value_is_true($use_c13_timeseries) ) {
-           add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'atm_c13_filename',
-                   'use_c13'=>$use_c13, 'use_cn'=>$nl_flags->{'use_cn'}, 'use_c13_timeseries'=>$nl->get_value('use_c13_timeseries') );
-        }
-      } else {
-        if ( defined($nl->get_value('use_c13_timeseries')) ||
-             defined($nl->get_value('atm_c13_filename')) ) {
-          $log->fatal_error("use_c13 is FALSE and use_c13_timeseries or atm_c13_filename set");
-        }
+    if ( &value_is_true($use_c13) ) {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_c13_timeseries', 'bgc_mode'=>$nl_flags->{'bgc_mode'}, 'phys'=>$nl_flags->{'phys'});
+      my $use_c13_timeseries = $nl->get_value('use_c13_timeseries');
+      if ( &value_is_true($use_c13_timeseries) ) {
+         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'atm_c13_filename',
+                 'use_c13'=>$use_c13, 'use_cn'=>$nl_flags->{'use_cn'}, 'use_c13_timeseries'=>$nl->get_value('use_c13_timeseries'),
+                 'ssp_rcp'=>$nl_flags->{'ssp_rcp'} );
       }
     } else {
       if ( defined($nl->get_value('use_c13_timeseries')) ||
            defined($nl->get_value('atm_c13_filename')) ) {
-        $log->fatal_error("use_c13 NOT set to .true., but use_c13_bompspike/atm_c13_filename defined.");
+        $log->fatal_error("use_c13 is FALSE and use_c13_timeseries or atm_c13_filename set");
       }
     }
   } else {
-    if ( defined($use_c13) ||
-         defined($use_c14) ||
-         defined($nl->get_value('use_c14_bombspike')) ||
+    if ( &value_is_true($use_c13) ||
+         &value_is_true($use_c14) ||
+         &value_is_true($nl->get_value('use_c14_bombspike')) ||
          defined($nl->get_value('atm_c14_filename'))  ||
-         defined($nl->get_value('use_c13_timeseries')) ||
+         &value_is_true($nl->get_value('use_c13_timeseries')) ||
          defined($nl->get_value('atm_c13_filename')) ) {
            $log->fatal_error("bgc=sp and C isotope  namelist variables were set, both can't be used at the same time");
     }
@@ -3139,47 +3865,21 @@ sub setup_logic_c_isotope {
 #-------------------------------------------------------------------------------
 
 sub setup_logic_nitrogen_deposition {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   #
-  # Nitrogen deposition for bgc=CN
+  # Nitrogen deposition for bgc=CN or fates
   #
-
-  if ( $physv->as_long() == $physv->as_long("clm4_0") && $nl_flags->{'bgc_mode'} ne "none" ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'ndepmapalgo', 'phys'=>$nl_flags->{'phys'},
-                'bgc'=>$nl_flags->{'bgc_mode'}, 'hgrid'=>$nl_flags->{'res'},
-                'clm_accelerated_spinup'=>$nl_flags->{'clm_accelerated_spinup'} );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_ndep', 'phys'=>$nl_flags->{'phys'},
-                'bgc'=>$nl_flags->{'bgc_mode'}, 'sim_year'=>$nl_flags->{'sim_year'},
-                'sim_year_range'=>$nl_flags->{'sim_year_range'});
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_ndep', 'phys'=>$nl_flags->{'phys'},
-                'bgc'=>$nl_flags->{'bgc_mode'}, 'sim_year'=>$nl_flags->{'sim_year'},
-                'sim_year_range'=>$nl_flags->{'sim_year_range'});
-
-    # Set align year, if first and last years are different
-    if ( $nl->get_value('stream_year_first_ndep') != $nl->get_value('stream_year_last_ndep') ) {
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'model_year_align_ndep', 'sim_year'=>$nl_flags->{'sim_year'},
-                  'sim_year_range'=>$nl_flags->{'sim_year_range'});
-    }
-
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_ndep', 'phys'=>$nl_flags->{'phys'},
-                'bgc'=>$nl_flags->{'bgc_mode'}, 'rcp'=>$nl_flags->{'rcp'},
-                'hgrid'=>"1.9x2.5" );
-
-  } elsif ( $physv->as_long() >= $physv->as_long("clm4_5") && $nl_flags->{'bgc_mode'} =~/cn|bgc/ ) {
+  if ( ($nl_flags->{'bgc_mode'} =~/bgc/) ) {   # or  ($nl_flags->{'bgc_mode'} =~/fates/) ) {
     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'ndepmapalgo', 'phys'=>$nl_flags->{'phys'},
                 'use_cn'=>$nl_flags->{'use_cn'}, 'hgrid'=>$nl_flags->{'res'},
                 'clm_accelerated_spinup'=>$nl_flags->{'clm_accelerated_spinup'} );
-    if ( defined($opts->{'use_case'}) ) {
-       if ( ($nl_flags->{'lnd_tuning_mode'} =~ /clm5_0_cam/) && ($opts->{'use_case'} eq "1850_control") ) {
-          add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'ndep_taxmode', 'phys'=>$nl_flags->{'phys'},
-                      'use_cn'=>$nl_flags->{'use_cn'}, 
-                      'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'} );
-          add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'ndep_varlist', 'phys'=>$nl_flags->{'phys'},
-                      'use_cn'=>$nl_flags->{'use_cn'}, 
-                      'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'} );
-       }
-    }
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'ndep_taxmode', 'phys'=>$nl_flags->{'phys'},
+		'use_cn'=>$nl_flags->{'use_cn'},
+		'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'} );
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'ndep_varlist', 'phys'=>$nl_flags->{'phys'},
+		'use_cn'=>$nl_flags->{'use_cn'},
+		'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'} );
     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_ndep', 'phys'=>$nl_flags->{'phys'},
                 'use_cn'=>$nl_flags->{'use_cn'}, 'sim_year'=>$nl_flags->{'sim_year'},
                 'sim_year_range'=>$nl_flags->{'sim_year_range'});
@@ -3192,9 +3892,36 @@ sub setup_logic_nitrogen_deposition {
                   'sim_year_range'=>$nl_flags->{'sim_year_range'});
     }
     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_ndep', 'phys'=>$nl_flags->{'phys'},
-                'use_cn'=>$nl_flags->{'use_cn'}, 'rcp'=>$nl_flags->{'rcp'},
-                'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'},
-                'hgrid'=>"1.9x2.5" );
+                'use_cn'=>$nl_flags->{'use_cn'}, 'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'},
+                'hgrid'=>"0.9x1.25", 'ssp_rcp'=>$nl_flags->{'ssp_rcp'}, 'nofail'=>1 );
+    if ( ! defined($nl->get_value('stream_fldfilename_ndep') ) ) {
+        # Also check at f19 resolution
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_ndep', 'phys'=>$nl_flags->{'phys'},
+                    'use_cn'=>$nl_flags->{'use_cn'}, 'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'},
+                    'hgrid'=>"1.9x2.5", 'ssp_rcp'=>$nl_flags->{'ssp_rcp'}, 'nofail'=>1 );
+        # If not found report an error
+        if ( ! defined($nl->get_value('stream_fldfilename_ndep') ) ) {
+            $log->warning("Did NOT find the Nitrogen-deposition forcing file (stream_fldfilename_ndep) for this ssp_rcp\n" .
+                          "One way to get around this is to point to a file for another existing ssp_rcp in your user_nl_clm file.\n" .
+                          "If you are running with CAM and WACCM chemistry Nitrogen deposition will come through the coupler.\n" .
+                          "This file won't be used, so it doesn't matter what it points to -- but it's required to point to something.\n" )
+        }
+    }
+    if ($opts->{'driver'} eq "nuopc" ) {
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_meshfile_ndep', 'phys'=>$nl_flags->{'phys'},
+                    'use_cn'=>$nl_flags->{'use_cn'}, 'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'},
+                    'hgrid'=>"0.9x1.25", 'ssp_rcp'=>$nl_flags->{'ssp_rcp'}, 'nofail'=>1 );
+        if ( ! defined($nl->get_value('stream_fldfilename_ndep') ) ) {
+            # Also check at f19 resolution
+            add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_meshfile_ndep', 'phys'=>$nl_flags->{'phys'},
+                        'use_cn'=>$nl_flags->{'use_cn'}, 'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'},
+                        'hgrid'=>"1.9x2.5", 'ssp_rcp'=>$nl_flags->{'ssp_rcp'}, 'nofail'=>1 );
+            # If not found report an error
+            if ( ! defined($nl->get_value('stream_meshfile_ndep') ) ) {
+                $log->warning("Did NOT find the Nitrogen-deposition meshfile file (stream_meshfilee_ndep) for this ssp_rcp. \n")
+            }
+        }
+    }
   } else {
     # If bgc is NOT CN/CNDV then make sure none of the ndep settings are set!
     if ( defined($nl->get_value('stream_year_first_ndep')) ||
@@ -3214,15 +3941,88 @@ sub setup_logic_nitrogen_deposition {
 
 #-------------------------------------------------------------------------------
 
-sub setup_logic_cnmresp {
+sub setup_logic_fan_nml {
   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+
+  #
+  # Nitrogen deposition2 for bgc=CN
+  #
+
+  if ( $nl_flags->{'bgc_mode'} ne "none" && value_is_true( $nl_flags->{'use_fan'} ) ) {
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fan_mapalgo', 'phys'=>$nl_flags->{'phys'}, 
+                'bgc'=>$nl_flags->{'bgc_mode'}, 'hgrid'=>$nl_flags->{'res'},
+                'clm_accelerated_spinup'=>$nl_flags->{'clm_accelerated_spinup'} );
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_fan', 'phys'=>$nl_flags->{'phys'},
+                'bgc'=>$nl_flags->{'bgc_mode'}, 'sim_year'=>$nl_flags->{'sim_year'},
+                'sim_year_range'=>$nl_flags->{'sim_year_range'});
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_fan', 'phys'=>$nl_flags->{'phys'},
+                'bgc'=>$nl_flags->{'bgc_mode'}, 'sim_year'=>$nl_flags->{'sim_year'},
+                'sim_year_range'=>$nl_flags->{'sim_year_range'});
+
+    # Set align year, if first and last years are different
+    if ( $nl->get_value('stream_year_first_fan') != $nl->get_value('stream_year_last_fan') ) {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'model_year_align_fan', 'sim_year'=>$nl_flags->{'sim_year'},
+                  'sim_year_range'=>$nl_flags->{'sim_year_range'});
+    }
+
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_fan', 'phys'=>$nl_flags->{'phys'},
+                'bgc'=>$nl_flags->{'bgc_mode'},
+                'hgrid'=>"360x720cru" );
+
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fan_to_bgc_crop',
+		'use_cn'=>$nl_flags->{'use_cn'}, 'use_ed'=>$nl_flags->{'use_ed'} );
+    $nl_flags->{'fan_to_bgc_crop'} = $nl->get_value('fan_to_bgc_crop');
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fan_to_bgc_veg',
+		'use_cn'=>$nl_flags->{'use_cn'}, 'use_ed'=>$nl_flags->{'use_ed'} );
+    $nl_flags->{'use_veg'} = $nl->get_value('fan_to_bgc_veg');
+    
+    
+  } elsif ( $nl_flags->{'bgc_mode'} =~/cn|bgc/ && value_is_true( $nl_flags->{'use_fan'} ) ) {
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fan_mapalgo', 'phys'=>$nl_flags->{'phys'},
+                'use_cn'=>$nl_flags->{'use_cn'}, 'hgrid'=>$nl_flags->{'res'},
+                'clm_accelerated_spinup'=>$nl_flags->{'clm_accelerated_spinup'} );
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_fan', 'phys'=>$nl_flags->{'phys'},
+                'use_cn'=>$nl_flags->{'use_cn'}, 'sim_year'=>$nl_flags->{'sim_year'},
+                'sim_year_range'=>$nl_flags->{'sim_year_range'});
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_fan', 'phys'=>$nl_flags->{'phys'},
+                'use_cn'=>$nl_flags->{'use_cn'}, 'sim_year'=>$nl_flags->{'sim_year'},
+                'sim_year_range'=>$nl_flags->{'sim_year_range'});
+    # Set align year, if first and last years are different
+    if ( $nl->get_value('stream_year_first_fan') != $nl->get_value('stream_year_last_fan') ) {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'model_year_align_fan', 'sim_year'=>$nl_flags->{'sim_year'},
+                  'sim_year_range'=>$nl_flags->{'sim_year_range'});
+    }
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_fan', 'phys'=>$nl_flags->{'phys'},
+                'use_cn'=>$nl_flags->{'use_cn'},
+                'hgrid'=>"360x720cru" );
+  } else {
+    # If bgc is NOT CN/CNDV then make sure none of the fan settings are set!
+    if ( value_is_true( $nl_flags->{'use_fan'} ) ) { 
+      if ( defined($nl->get_value('stream_year_first_fan')) ||
+           defined($nl->get_value('stream_year_last_fan'))  ||
+           defined($nl->get_value('model_year_align_fan'))  ||
+           defined($nl->get_value('stream_fldfilename_fan'))
+         ) {
+        fatal_error("When bgc is NOT CN or CNDV none of: stream_year_first_fan," .
+                    "stream_year_last_fan, model_year_align_fan, nor stream_fldfilename_fan" .
+                    " can be set!\n");
+      }
+    }
+  }
+}
+
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_cnmresp {
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   #
   # CN Maintence respiration for bgc=CN
   #
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") && $nl_flags->{'bgc_mode'} ne "sp" ) {
-    # When FUN is on and it's clm5_0 get a default value
-    if ( &value_is_true( $nl->get_value('use_fun') ) && $physv->as_long() >= $physv->as_long("clm5_0")) {
+  if ( $nl_flags->{'bgc_mode'} ne "sp" ) {
+    # When FUN is on get a default value
+    if ( &value_is_true( $nl->get_value('use_fun') ) ) {
        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
                    $nl, 'br_root', 'phys'=>$nl_flags->{'phys'},
                    'use_fun'=>$nl->get_value('use_fun'),
@@ -3231,7 +4031,7 @@ sub setup_logic_cnmresp {
   } else {
     # If bgc is NOT CN/CNDV then make sure not set
     if ( defined($nl->get_value('br_root'))) {
-      $log->fatal_error("br_root can NOT be set when phys==clm4_0 or bgc_mode==sp!");
+      $log->fatal_error("br_root can NOT be set when bgc_mode==sp!");
     }
   }
 }
@@ -3240,34 +4040,32 @@ sub setup_logic_cnmresp {
 
 sub setup_logic_photosyns {
   # MUST be after use_hydrstress is set
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   #
-  # Photo synthesis
+  # Photosynthesis
   #
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
-                 $nl, 'rootstem_acc', 'phys'=>$nl_flags->{'phys'});
-     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
-                 $nl, 'light_inhibit', 'phys'=>$nl_flags->{'phys'});
-     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
-                 $nl, 'leafresp_method', 'phys'=>$nl_flags->{'phys'},
-                 'use_cn'=>$nl_flags->{'use_cn'});
-     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
-                 $nl, 'modifyphoto_and_lmr_forcrop', 'phys'=>$nl_flags->{'phys'} );
-     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
-                 $nl, 'stomatalcond_method', 'phys'=>$nl_flags->{'phys'}, 
-                 'use_hydrstress'=>$nl_flags->{'use_hydrstress'} );
-     # When CN on, must NOT be scaled by vcmax25top
-     if ( &value_is_true( $nl_flags->{'use_cn'} ) )  {
-       if ( $nl->get_value('leafresp_method') == 0 ) {
-         $log->fatal_error("leafresp_method can NOT be set to scaled to vcmax (0) when CN is on!");
-       }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
+              $nl, 'rootstem_acc', 'phys'=>$nl_flags->{'phys'});
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
+              $nl, 'light_inhibit', 'phys'=>$nl_flags->{'phys'});
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
+              $nl, 'leafresp_method', 'phys'=>$nl_flags->{'phys'},
+              'use_cn'=>$nl_flags->{'use_cn'});
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
+              $nl, 'modifyphoto_and_lmr_forcrop', 'phys'=>$nl_flags->{'phys'} );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
+              $nl, 'stomatalcond_method', 'phys'=>$nl_flags->{'phys'},
+              'use_hydrstress'=>$nl_flags->{'use_hydrstress'} );
+  # When CN on, must NOT be scaled by vcmax25top
+  if ( &value_is_true( $nl_flags->{'use_cn'} ) ) {
+     if ( $nl->get_value('leafresp_method') == 0 ) {
+        $log->fatal_error("leafresp_method can NOT be set to scaled to vcmax (0) when CN is on!");
+     }
      # And when CN off, must NOT be anything besides scaled by vxmac25top
-     } else {
-       if ( $nl->get_value('leafresp_method') != 0 ) {
-         $log->fatal_error("leafresp_method can NOT be set to anything besides scaled to vcmax (0) when bgc_mode==sp!");
-       }
+  } else {
+     if ( $nl->get_value('leafresp_method') != 0 ) {
+        $log->fatal_error("leafresp_method can NOT be set to anything besides scaled to vcmax (0) when bgc_mode==sp!");
      }
   }
 }
@@ -3275,77 +4073,90 @@ sub setup_logic_photosyns {
 #-------------------------------------------------------------------------------
 
 sub setup_logic_canopy {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
   #
   # Canopy state
   #
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
-                 $nl, 'leaf_mr_vcm', 'phys'=>$nl_flags->{'phys'} )
-  }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults,
+              $nl, 'leaf_mr_vcm', 'phys'=>$nl_flags->{'phys'} )
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_logic_popd_streams {
-  # population density streams require clm4_5/clm5_0 and CN/BGC
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  # population density streams require CN/BGC
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    if ( &value_is_true($nl_flags->{'cnfireson'}) ) {
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'popdensmapalgo', 'hgrid'=>$nl_flags->{'res'},
-                  'clm_accelerated_spinup'=>$nl_flags->{'clm_accelerated_spinup'}, 'cnfireson'=>$nl_flags->{'cnfireson'}  );
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_popdens', 'phys'=>$nl_flags->{'phys'},
-                  'cnfireson'=>$nl_flags->{'cnfireson'}, 'sim_year'=>$nl_flags->{'sim_year'},
-                  'sim_year_range'=>$nl_flags->{'sim_year_range'});
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_popdens', 'phys'=>$nl_flags->{'phys'},
-                  'cnfireson'=>$nl_flags->{'cnfireson'}, 'sim_year'=>$nl_flags->{'sim_year'},
-                  'sim_year_range'=>$nl_flags->{'sim_year_range'});
-      # Set align year, if first and last years are different
-      if ( $nl->get_value('stream_year_first_popdens') !=
-           $nl->get_value('stream_year_last_popdens') ) {
+  if ( &value_is_true($nl_flags->{'cnfireson'}) ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'popdensmapalgo', 'hgrid'=>$nl_flags->{'res'},
+                 'clm_accelerated_spinup'=>$nl_flags->{'clm_accelerated_spinup'}, 'cnfireson'=>$nl_flags->{'cnfireson'}  );
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_popdens', 'phys'=>$nl_flags->{'phys'},
+                 'cnfireson'=>$nl_flags->{'cnfireson'}, 'sim_year'=>$nl_flags->{'sim_year'},
+                 'sim_year_range'=>$nl_flags->{'sim_year_range'});
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_popdens', 'phys'=>$nl_flags->{'phys'},
+                 'cnfireson'=>$nl_flags->{'cnfireson'}, 'sim_year'=>$nl_flags->{'sim_year'},
+                 'sim_year_range'=>$nl_flags->{'sim_year_range'});
+     # Set align year, if first and last years are different
+     if ( $nl->get_value('stream_year_first_popdens') !=
+          $nl->get_value('stream_year_last_popdens') ) {
         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'model_year_align_popdens', 'sim_year'=>$nl_flags->{'sim_year'},
                     'sim_year_range'=>$nl_flags->{'sim_year_range'}, 'cnfireson'=>$nl_flags->{'cnfireson'});
-      }
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_popdens', 'phys'=>$nl_flags->{'phys'},
-                  'cnfireson'=>$nl_flags->{'cnfireson'}, 'hgrid'=>"0.5x0.5" );
-    } else {
-      # If bgc is NOT CN/CNDV or fire_method==nofire then make sure none of the popdens settings are set
-      if ( defined($nl->get_value('stream_year_first_popdens')) ||
-           defined($nl->get_value('stream_year_last_popdens'))  ||
-           defined($nl->get_value('model_year_align_popdens'))  ||
-           defined($nl->get_value('stream_fldfilename_popdens'))   ) {
-        $log->fatal_error("When bgc is SP (NOT CN or BGC) or fire_method==nofire none of: stream_year_first_popdens,\n" .
-                    "stream_year_last_popdens, model_year_align_popdens, nor\n" .
-                    "stream_fldfilename_popdens can be set!");
-      }
+     }
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_popdens', 'phys'=>$nl_flags->{'phys'},
+                 'cnfireson'=>$nl_flags->{'cnfireson'}, 'hgrid'=>"0.5x0.5", 'ssp_rcp'=>$nl_flags->{'ssp_rcp'} );
+
+    if ($opts->{'driver'} eq "nuopc" ) {
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_meshfile_popdens', 'hgrid'=>"0.5x0.5");
+        my $inputdata_rootdir = $nl_flags->{'inputdata_rootdir'};
+        my $default_value = $nl->get_value('stream_meshfile_popdens');
+        my $none_filename = $inputdata_rootdir . '/none';
+        my $none_filename = &quote_string($none_filename);
+        if ($default_value eq $none_filename) {
+            my $var = 'stream_meshfile_popdens';
+            my $group = $definition->get_group_name($var);
+            my $val = "none";
+            $val = &quote_string( $val );
+            $nl->set_variable_value($group, $var, $val);
+        }
     }
+  } else {
+     # If bgc is NOT CN/CNDV or fire_method==nofire then make sure none of the popdens settings are set
+     if ( defined($nl->get_value('stream_year_first_popdens')) ||
+          defined($nl->get_value('stream_year_last_popdens'))  ||
+          defined($nl->get_value('model_year_align_popdens'))  ||
+          defined($nl->get_value('popdens_tintalgo'        ))  ||
+          defined($nl->get_value('stream_fldfilename_popdens'))   ) {
+        $log->fatal_error("When bgc is SP (NOT CN or BGC) or fire_method==nofire none of: stream_year_first_popdens,\n" .
+                          "stream_year_last_popdens, model_year_align_popdens, popdens_tintalgo nor\n" .
+                          "stream_fldfilename_popdens can be set!");
+     }
   }
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_logic_urbantv_streams {
-  # urban time varying streams require clm4_5/clm5_0
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'urbantvmapalgo',
-                  'hgrid'=>$nl_flags->{'res'} );
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_urbantv', 'phys'=>$nl_flags->{'phys'},
-                  'sim_year'=>$nl_flags->{'sim_year'},
-                  'sim_year_range'=>$nl_flags->{'sim_year_range'});
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_urbantv', 'phys'=>$nl_flags->{'phys'},
-                  'sim_year'=>$nl_flags->{'sim_year'},
-                  'sim_year_range'=>$nl_flags->{'sim_year_range'});
-      # Set align year, if first and last years are different
-      if ( $nl->get_value('stream_year_first_urbantv') !=
-           $nl->get_value('stream_year_last_urbantv') ) {
-           add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
-                       'model_year_align_urbantv', 'sim_year'=>$nl_flags->{'sim_year'},
-                       'sim_year_range'=>$nl_flags->{'sim_year_range'});
-      }
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_urbantv', 'phys'=>$nl_flags->{'phys'},
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'urbantvmapalgo',
+              'hgrid'=>$nl_flags->{'res'} );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_urbantv', 'phys'=>$nl_flags->{'phys'},
+              'sim_year'=>$nl_flags->{'sim_year'},
+              'sim_year_range'=>$nl_flags->{'sim_year_range'});
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_urbantv', 'phys'=>$nl_flags->{'phys'},
+              'sim_year'=>$nl_flags->{'sim_year'},
+              'sim_year_range'=>$nl_flags->{'sim_year_range'});
+  # Set align year, if first and last years are different
+  if ( $nl->get_value('stream_year_first_urbantv') !=
+       $nl->get_value('stream_year_last_urbantv') ) {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
+                 'model_year_align_urbantv', 'sim_year'=>$nl_flags->{'sim_year'},
+                 'sim_year_range'=>$nl_flags->{'sim_year_range'});
+  }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_urbantv', 'phys'=>$nl_flags->{'phys'},
+              'hgrid'=>"0.9x1.25", 'urban_explicit_ac'=>$nl->get_value('urban_explicit_ac') );
+  if ($opts->{'driver'} eq "nuopc" ) {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_meshfile_urbantv', 'phys'=>$nl_flags->{'phys'},
                   'hgrid'=>"0.9x1.25" );
   }
 }
@@ -3353,18 +4164,17 @@ sub setup_logic_urbantv_streams {
 #-------------------------------------------------------------------------------
 
 sub setup_logic_lightning_streams {
-  # lightning streams require clm4_5/clm5_0 and CN/BGC
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  # lightning streams require CN/BGC
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    if ( &value_is_true($nl_flags->{'cnfireson'}) ) {
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'lightngmapalgo', 'use_cn'=>$nl_flags->{'use_cn'},
+    if ( $nl_flags->{'light_res'} ne "none" ) {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'lightngmapalgo',
                   'hgrid'=>$nl_flags->{'res'},
                   'clm_accelerated_spinup'=>$nl_flags->{'clm_accelerated_spinup'}  );
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_lightng', 'use_cn'=>$nl_flags->{'use_cn'},
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_lightng',
                   'sim_year'=>$nl_flags->{'sim_year'},
                   'sim_year_range'=>$nl_flags->{'sim_year_range'});
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_lightng', 'use_cn'=>$nl_flags->{'use_cn'},
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_lightng',
                   'sim_year'=>$nl_flags->{'sim_year'},
                   'sim_year_range'=>$nl_flags->{'sim_year_range'});
       # Set align year, if first and last years are different
@@ -3372,20 +4182,24 @@ sub setup_logic_lightning_streams {
            $nl->get_value('stream_year_last_lightng') ) {
         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'model_year_align_lightng', 'sim_year'=>$nl_flags->{'sim_year'},
                     'sim_year_range'=>$nl_flags->{'sim_year_range'});
+     }
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_lightng',
+                 'hgrid'=>$nl_flags->{'light_res'} );
+      if ($opts->{'driver'} eq "nuopc" ) {
+          add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_meshfile_lightng',
+                      'hgrid'=>$nl_flags->{'light_res'} );
       }
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_lightng', 'use_cn'=>$nl_flags->{'use_cn'},
-                  'hgrid'=>$nl_flags->{'light_res'} );
-    } else {
-      # If bgc is NOT CN/CNDV then make sure none of the Lightng settings are set
-      if ( defined($nl->get_value('stream_year_first_lightng')) ||
-           defined($nl->get_value('stream_year_last_lightng'))  ||
-           defined($nl->get_value('model_year_align_lightng'))  ||
-           defined($nl->get_value('stream_fldfilename_lightng'))   ) {
-        $log->fatal_error("When bgc is SP (NOT CN or BGC) or fire_method==nofire none of: stream_year_first_lightng,\n" .
-                    "stream_year_last_lightng, model_year_align_lightng, nor\n" .
-                    "stream_fldfilename_lightng can be set!");
-      }
-    }
+  } else {
+     # If bgc is NOT CN/CNDV then make sure none of the Lightng settings are set
+     if ( defined($nl->get_value('stream_year_first_lightng')) ||
+          defined($nl->get_value('stream_year_last_lightng'))  ||
+          defined($nl->get_value('model_year_align_lightng'))  ||
+          defined($nl->get_value('lightng_tintalgo'        ))  ||
+          defined($nl->get_value('stream_fldfilename_lightng'))   ) {
+        $log->fatal_error("When bgc is SP (NOT CN or BGC or FATES) or fire is turned off none of: stream_year_first_lightng,\n" .
+                          "stream_year_last_lightng, model_year_align_lightng, lightng_tintalgo nor\n" .
+                          "stream_fldfilename_lightng can be set!");
+     }
   }
 }
 
@@ -3394,34 +4208,121 @@ sub setup_logic_lightning_streams {
 sub setup_logic_dry_deposition {
   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
+  my @list = ( "drydep_list", "dep_data_file");
   if ($opts->{'drydep'} ) {
     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'drydep_list');
-    add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'drydep_method');
-  } else {
-    if ( defined($nl->get_value('drydep_list')) ||
-         defined($nl->get_value('drydep_method')) ) {
-      $log->fatal_error("drydep_list or drydep_method defined, but drydep option NOT set");
-    }
+    add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'dep_data_file');
+    &remove_newlines( $nl, $definition, "drydep_list" );
+  }
+  if ( &value_is_true( $nl_flags->{'use_fates'}) ) {
+     foreach my $var ( @list ) {
+        if ( defined($nl->get_value($var)) ) {
+           $log->fatal_error("DryDeposition $var is being set and can NOT be on when FATES is also on.\n" .
+                             "   Use the '--no-drydep' option when '-bgc fates' is activated");
+        }
+     }
   }
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_logic_fire_emis {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  my @list = ( "fire_emis_eleveated", "fire_emis_factors_file", "fire_emis_specifier");
 
   if ($opts->{'fire_emis'} ) {
-    if ( $physv->as_long() < $physv->as_long("clm4_5") ) {
-      $log->fatal_error("fire_emis option can NOT be set for CLM versions before clm4_5");
-    }
     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fire_emis_factors_file');
     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fire_emis_specifier');
+  }
+  foreach my $var ( @list ) {
+     if ( defined($nl->get_value($var)) ) {
+        if ( &value_is_true( $nl_flags->{'use_fates'} ) ) {
+          $log->warning("Fire emission option $var can NOT be on when FATES is also on.\n" .
+                      "  DON'T use the '--fire_emis' option when '--bgc fates' is activated");
+        } elsif ( ! &value_is_true( $nl_flags->{'use_cn'} ) ) {
+          $log->fatal_error("Fire emission option $var can NOT be on when BGC SP (i.e. Satellite Phenology) is also on.\n" .
+                           "  DON'T use the '--fire_emis' option when '--bgc sp' is activated");
+        } elsif ( &value_is_true( $nl_flags->{'use_cn'}) ) {
+          my $fire_method = remove_leading_and_trailing_quotes( $nl->get_value('fire_method') );
+          if ( $fire_method eq "nofire" ) {
+             $log->fatal_error("Fire emission option $var can NOT be on with BGC and fire_method=='nofire'.\n" .
+                              "  DON'T use the '--fire_emis' option when fire_method is nofire");
+          }
+        }
+     }
+   }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_dust_emis {
+  # Logic to handle the dust emissions namelists, both drv_flds_in and lnd_in files
+  my ($opts, $nl_flags, $definition, $defaults, $nl, $envxml_ref) = @_;
+
+  # Only set dust emission settings -- if not connected to CAM
+  # Longer term plan is to remove this logic and have CTSM just set it and for CAM to use what CLM decides
+  # See: https://github.com/ESCOMP/CTSM/issues/2713
+  my $lnd_sets_dust = logical_to_fortran($envxml_ref->{'LND_SETS_DUST_EMIS_DRV_FLDS'});
+  if ( &value_is_true( $lnd_sets_dust)) {
+
+      # First get the dust emission method
+      my $var = "dust_emis_method";
+      add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var );
+      my $dust_emis_method = remove_leading_and_trailing_quotes( $nl->get_value($var) );
+
+      my @zender_files_in_lnd_opts = ( "stream_fldfilename_zendersoilerod", "stream_meshfile_zendersoilerod",
+                                       "zendersoilerod_mapalgo" );
+      if ( $dust_emis_method eq "Zender_2003" ) {
+         # get the zender_soil_erod_source
+         add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
+                     "zender_soil_erod_source", 'dust_emis_method'=>$dust_emis_method );
+
+         my $zender_source = remove_leading_and_trailing_quotes( $nl->get_value('zender_soil_erod_source') );
+         if ( $zender_source eq "lnd" ) {
+            foreach my $option ( @zender_files_in_lnd_opts ) {
+               add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $option,
+                           'dust_emis_method'=>$dust_emis_method, 'zender_soil_erod_source'=>$zender_source,
+                           'hgrid'=>$nl_flags->{'res'}, 'lnd_tuning_mode'=>$nl_flags->{'lnd_tuning_mode'} );
+            }
+         } elsif ( $zender_source eq "atm" ) {
+            foreach my $option ( @zender_files_in_lnd_opts ) {
+               if ( defined($nl->get_value($option)) ) {
+                  $log->fatal_error("zender_soil_erod_source is atm, and the file option $option is being set" .
+                                    " which should NOT be unless you want it handled here in the LAND model, " .
+                                    "otherwise the equivalent option is set in CAM" );
+               }
+            }
+         } elsif ( $zender_source eq "none" ) {
+            $log->fatal_error("zender_soil_erod_source is set to none and only atm or lnd should be used when $var is Zender_2002" );
+         }
+      } else {
+         # Verify that NONE of the Zender options are being set if Zender is NOT being used
+         push @zender_files_in_lnd_opts, "zender_soil_erod_source";
+         foreach my $option ( @zender_files_in_lnd_opts ) {
+            if ( defined($nl->get_value($option)) ) {
+               $log->fatal_error("dust_emis_method is NOT set to Zender_2003, but one of it's options " .
+                                 "$option is being set, need to change one or the other" );
+            }
+         }
+      }
+  # Otherwise make sure dust settings are NOT being set in CLM
   } else {
-    if ( defined($nl->get_value('fire_emis_elevated'))     ||
-         defined($nl->get_value('fire_emis_factors_file')) ||
-         defined($nl->get_value('fire_emis_specifier')) ) {
-      $log->fatal_error("fire_emission setting defined: fire_emis_elevated, fire_emis_factors_file, or fire_emis_specifier, but fire_emis option NOT set");
-    }
+      my @vars = ( "dust_emis_method", "zender_soil_erod_source" );
+      foreach my $option ( @vars ) {
+         if ( defined($nl->get_value($option)) ) {
+            $log->fatal_error("Dust emission variable is being set in CTSM, which should NOT be done when" .
+                              " connected to CAM as CAM should set them");
+         }
+      }
+      # Now process the CAM drv_flds_in to get the dust settings
+      # This requires that the CAM drv_flds_in namelist be created BEFORE CLM
+      # and that the path below NOT be changed. Hence, there's some fragility here
+      # to future changes.
+      my $infile = $opts->{'envxml_dir'} . "/Buildconf/camconf/drv_flds_in";
+      $log->verbose_message("Read in the drv_flds_in file generated by CAM's build-namelist");
+      # When merging the CAM namelist in -- die with an error if there's a conflict between CAM and CLM
+      process_namelist_infile( $definition, $nl, $envxml_ref, $infile, 'die_on_conflict'=>1 );
   }
 }
 
@@ -3429,131 +4330,359 @@ sub setup_logic_fire_emis {
 
 sub setup_logic_megan {
   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+  # Setup megan_emis_nl namelist for drv_flds_in
 
   my $var   = "megan";
 
   if ( $opts->{$var} eq "default" ) {
-    add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
-'megan', clm_accelerated_spinup=>$nl_flags->{'clm_accelerated_spinup'} );
+     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'megan',
+                 'clm_accelerated_spinup'=>$nl_flags->{'clm_accelerated_spinup'},
+                 'configuration'=>$nl_flags->{'configuration'} );
     $nl_flags->{$var} = $nl->get_value($var);
   } else {
     $nl_flags->{$var} = $opts->{$var};
   }
 
   if ($nl_flags->{'megan'} ) {
-    if ( &value_is_true( $nl_flags->{'use_fates'} ) ) {
-       $log->fatal_error("MEGAN can NOT be on when ED is also on.\n" .
-                   "   Use the '-no-megan' option when '-bgc fates' is activated");
-    }
     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'megan_specifier');
-    check_megan_spec( $opts, $nl, $definition );
     add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'megan_factors_file');
-  } else {
-    if ( defined($nl->get_value('megan_specifier')) ||
+  }
+  if ( defined($nl->get_value('megan_specifier')) ||
          defined($nl->get_value('megan_factors_file')) ) {
-      $log->fatal_error("megan_specifier or megan_factors_file defined, but megan option NOT set");
+    check_megan_spec( $opts, $nl, $definition );
+    if ( &value_is_true( $nl_flags->{'use_fates'} ) ) {
+	$log->fatal_error("MEGAN can NOT be on when FATES is also on.\n" .
+			  "   Use the '-no-megan' option when '-bgc fates' is activated");
     }
+    &remove_newlines( $nl, $definition, "megan_specifier" );
   }
 }
 
 #-------------------------------------------------------------------------------
 
-sub setup_logic_lai_streams {
-  # lai streams require clm4_5/clm5_0
+sub setup_logic_megan_opts {
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+  # Setup megan_opts namelist
+  # This should be set when megan is turned on by CTSM, but also when CAM has turned it on
+
+  if ($nl_flags->{'megan'} ) {
+    add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'megan_use_gamma_sm');
+    if ( &value_is_true( $nl->get_value('megan_use_gamma_sm') ) ) {
+       add_default($opts,  $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'megan_min_gamma_sm');
+    } elsif ( defined($nl->get_value('megan_min_gamma_sm')) ) {
+       $log->fatal_error("megan_min_gamma_sm should NOT be set when megan_use_gamma_sm NOT TRUE.\n" );
+    }
+  }
+  else {
+     if ( defined($nl->get_value('megan_use_gamma_sm')) ||
+          defined($nl->get_value('megan_min_gamma_sm')) ) {
+          $log->fatal_error("MEGAN options should NOT be set when MEGAN is NOT in use.\n" );
+     }
+  }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_soilm_streams {
   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    if ( &value_is_true($nl_flags->{'use_crop'}) && &value_is_true($nl_flags->{'use_lai_streams'}) ) {
-      $log->fatal_error("turning use_lai_streams on is incompatable with use_crop set to true.");
-    }
-    if ( $nl_flags->{'bgc_mode'} eq "sp" ) {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_soil_moisture_streams');
+      if ( &value_is_true( $nl->get_value('use_soil_moisture_streams') ) ) {
+         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'soilm_tintalgo',
+                     'hgrid'=>$nl_flags->{'res'} );
+         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'soilm_offset',
+                     'hgrid'=>$nl_flags->{'res'} );
+         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_soilm', 'phys'=>$nl_flags->{'phys'},
+                     'sim_year'=>$nl_flags->{'sim_year'},
+                     'sim_year_range'=>$nl_flags->{'sim_year_range'});
+         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_soilm', 'phys'=>$nl_flags->{'phys'},
+                     'sim_year'=>$nl_flags->{'sim_year'},
+                     'sim_year_range'=>$nl_flags->{'sim_year_range'});
+         # Set align year, if first and last years are different
+         if ( $nl->get_value('stream_year_first_soilm') !=
+              $nl->get_value('stream_year_last_soilm') ) {
+              add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
+                          'model_year_align_soilm', 'sim_year'=>$nl_flags->{'sim_year'},
+                          'sim_year_range'=>$nl_flags->{'sim_year_range'});
+         }
+         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_soilm', 'phys'=>$nl_flags->{'phys'},
+                     'hgrid'=>$nl_flags->{'res'} );
+         if ( ($opts->{'use_case'} =~ /_transient$/) &&
+              (remove_leading_and_trailing_quotes($nl->get_value("soilm_tintalgo")) eq "linear") ) {
+             $log->warning("For a transient case, soil moisture streams, should NOT use soilm_tintalgo='linear'" .
+                           " since vegetated areas could go from missing to not missing or vice versa" );
+         }
+      } else {
+         if ( defined($nl->get_value('stream_year_first_soilm')) ||
+              defined($nl->get_value('model_year_align_soilm')) ||
+              defined($nl->get_value('stream_fldfilename_soilm')) ||
+              defined($nl->get_value('soilm_tintalgo')) ||
+              defined($nl->get_value('soilm_offset')) ||
+              defined($nl->get_value('stream_year_last_soilm')) ) {
+             $log->fatal_error("One of the soilm streams namelist items (stream_year_first_soilm, " .
+                                " model_year_align_soilm, stream_fldfilename_soilm, stream_fldfilename_soilm)" .
+                                " soilm_tintalgo soilm_offset" .
+                                " is defined, but use_soil_moisture_streams option NOT set to true");
+         }
+      }
+}
 
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_lai_streams');
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'lai_mapalgo',
-                  'hgrid'=>$nl_flags->{'res'} );
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_lai',
-                  'sim_year'=>$nl_flags->{'sim_year'},
-                  'sim_year_range'=>$nl_flags->{'sim_year_range'});
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_lai',
-                  'sim_year'=>$nl_flags->{'sim_year'},
-                  'sim_year_range'=>$nl_flags->{'sim_year_range'});
-      # Set align year, if first and last years are different
-      if ( $nl->get_value('stream_year_first_lai') !=
-           $nl->get_value('stream_year_last_lai') ) {
-           add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
-                       'model_year_align_lai', 'sim_year'=>$nl_flags->{'sim_year'},
-                       'sim_year_range'=>$nl_flags->{'sim_year_range'});
-      }
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_lai',
-                  'hgrid'=>"360x720cru" );
-    } else {
-      # If bgc is CN/CNDV then make sure none of the LAI settings are set
-      if ( defined($nl->get_value('stream_year_first_lai')) ||
-           defined($nl->get_value('stream_year_last_lai'))  ||
-           defined($nl->get_value('model_year_align_lai'))  ||
-           defined($nl->get_value('stream_fldfilename_lai'))   ) {
-             $log->fatal_error("When bgc is NOT SP none of the following can be set: stream_year_first_lai,\n" .
-                  "stream_year_last_lai, model_year_align_lai, nor\n" .
-                  "stream_fldfilename_lai (eg. don't use this option with BGC,CN,CNDV nor BGDCV).");
-      }
+#-------------------------------------------------------------------------------
+
+sub setup_logic_lai_streams {
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_lai_streams');
+
+  if ( &value_is_true($nl_flags->{'use_crop'}) && &value_is_true($nl->get_value('use_lai_streams'))  ) {
+    $log->fatal_error("turning use_lai_streams on is incompatable with use_crop set to true.");
+  }
+  if ( $nl_flags->{'bgc_mode'} eq "sp" || ($nl_flags->{'bgc_mode'} eq "fates" && &value_is_true($nl_flags->{'use_fates_sp'}) )) {
+     if ( &value_is_true($nl->get_value('use_lai_streams')) ) {
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_lai_streams');
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'lai_mapalgo',
+                   'hgrid'=>$nl_flags->{'res'} );
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_lai',
+                   'sim_year'=>$nl_flags->{'sim_year'},
+                   'sim_year_range'=>$nl_flags->{'sim_year_range'});
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_lai',
+                   'sim_year'=>$nl_flags->{'sim_year'},
+                   'sim_year_range'=>$nl_flags->{'sim_year_range'});
+       # Set align year, if first and last years are different
+       if ( $nl->get_value('stream_year_first_lai') !=
+            $nl->get_value('stream_year_last_lai') ) {
+          add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
+                      'model_year_align_lai', 'sim_year'=>$nl_flags->{'sim_year'},
+                      'sim_year_range'=>$nl_flags->{'sim_year_range'});
+       }
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_lai',
+                   'hgrid'=>"360x720cru" );
+       if ($opts->{'driver'} eq "nuopc" ) {
+           add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_meshfile_lai',
+                       'hgrid'=>"360x720cru" );
+       }
+     }
+  } else {
+     # If bgc is BGC/BGCDV then make sure none of the LAI settings are set
+     if ( &value_is_true($nl->get_value('use_lai_streams'))) {
+        $log->fatal_error("When not in SP mode use_lai_streams cannot be .true.\n" .
+                          "(eg. don't use this option with BGC or non-SP FATES), \n" .
+                          "Update compset to use SP)");
+     }
+     if ( defined($nl->get_value('stream_year_first_lai'))  ||
+          defined($nl->get_value('stream_year_last_lai'))   ||
+          defined($nl->get_value('model_year_align_lai'))   ||
+          defined($nl->get_value('lai_tintalgo'        ))   ||
+          defined($nl->get_value('stream_fldfilename_lai'))   ) {
+        $log->fatal_error("When not in SP mode none of the following can be set: stream_year_first_lai,\n" .
+                          "stream_year_last_lai, model_year_align_lai, lai_tintalgo nor\n" .
+                          "stream_fldfilename_lai (eg. don't use this option with BGC or FATES-SP).");
+     }
+  }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_cropcal_streams {
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  # Set up other crop calendar parameters
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'cropcals_rx');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'cropcals_rx_adapt');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_gdd20_seasons');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'flush_gdd20');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'generate_crop_gdds');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_mxmat');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_meshfile_cropcal');
+
+  # These can't both be true
+  my $cropcals_rx = $nl->get_value('cropcals_rx') ;
+  my $cropcals_rx_adapt = $nl->get_value('cropcals_rx_adapt') ;
+  if (&value_is_true($cropcals_rx) and &value_is_true($cropcals_rx_adapt)) {
+    $log->fatal_error("cropcals_rx and cropcals_rx_adapt may not both be true" );
+  }
+
+  # Add defaults if reading gdd20 seasons from stream files
+  my $stream_gdd20_seasons = $nl->get_value('stream_gdd20_seasons') ;
+  if ( &value_is_true($stream_gdd20_seasons)) {
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldFileName_gdd20_season_start');
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldFileName_gdd20_season_end');
+
+    # Check
+    my $gdd20_season_start_file = $nl->get_value('stream_fldFileName_gdd20_season_start') ;
+    my $gdd20_season_end_file = $nl->get_value('stream_fldFileName_gdd20_season_end') ;
+    if ( &string_is_undef_or_empty($gdd20_season_start_file) or &string_is_undef_or_empty($gdd20_season_end_file) ) {
+      $log->message($gdd20_season_start_file);
+      $log->message($gdd20_season_end_file);
+      $log->fatal_error("If stream_gdd20_seasons is true, gdd20 season start and end files must be provided." );
     }
+  }
+
+  # Add defaults if using prescribed crop calendars
+  if ( &value_is_true($cropcals_rx) or &value_is_true($cropcals_rx_adapt) ) {
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldFileName_swindow_start');
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldFileName_swindow_end');
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_cultivar_gdds');
+    if ( &value_is_true($cropcals_rx_adapt) ) {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldFileName_gdd20_baseline', 'stream_gdd20_seasons'=>$stream_gdd20_seasons);
+    }
+  }
+
+  # Add defaults if using any crop calendar input files
+  my $swindow_start_file = $nl->get_value('stream_fldFileName_swindow_start') ;
+  my $swindow_end_file = $nl->get_value('stream_fldFileName_swindow_end') ;
+  my $gdd_file = $nl->get_value('stream_fldFileName_cultivar_gdds') ;
+  my $gdd20_baseline_file = $nl->get_value('stream_fldFileName_gdd20_baseline') ;
+  my $mesh_file = $nl->get_value('stream_meshfile_cropcal') ;
+  if ( !&string_is_undef_or_empty($swindow_start_file) or !&string_is_undef_or_empty($swindow_end_file) or !&string_is_undef_or_empty($gdd_file) or !&string_is_undef_or_empty($gdd20_baseline_file)) {
+
+    # User gave an input file without specifying cropcals_rx or cropcals_rx_adapt = .true.
+    # Requiring this means nothing to the code, but helps namelist make more sense
+    if ( !&value_is_true($cropcals_rx) and !&value_is_true($cropcals_rx_adapt) ){
+      $log->fatal_error("If providing any crop calendar input file(s), cropcals_rx or cropcals_rx_adapt must be true" );
+    }
+
+    # User set cropcals_rx_adapt to true but set stream_fldFileName_gdd20_baseline to empty
+    if ( &value_is_true($cropcals_rx_adapt) and &string_is_undef_or_empty($gdd20_baseline_file) ) {
+      $log->fatal_error("If cropcals_rx_adapt is true, stream_fldFileName_gdd20_baseline must be provided" );
+    }
+
+    # cropcals_rx_adapt is false but user provided stream_fldFileName_gdd20_baseline
+    if ( !&value_is_true($cropcals_rx_adapt) and !&string_is_undef_or_empty($gdd20_baseline_file) ) {
+      $log->fatal_error("If stream_fldFileName_gdd20_baseline provided, cropcals_rx_adapt must be true" );
+    }
+
+    # User provided an input file but set mesh file to empty
+    if ( &string_is_undef_or_empty($mesh_file) ) {
+      $log->fatal_error("If providing any crop calendar input file(s), you must provide stream_meshfile_cropcal" );
+    }
+
+    # Set stream years
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_cropcal_swindows',
+                'sim_year'=>$nl_flags->{'sim_year'},
+                'sim_year_range'=>$nl_flags->{'sim_year_range'});
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_cropcal_swindows',
+                'sim_year'=>$nl_flags->{'sim_year'},
+                'sim_year_range'=>$nl_flags->{'sim_year_range'});
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'model_year_align_cropcal_swindows',
+                'sim_year'=>$nl_flags->{'sim_year'},
+                'sim_year_range'=>$nl_flags->{'sim_year_range'});
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_first_cropcal_cultivar_gdds',
+                'sim_year'=>$nl_flags->{'sim_year'},
+                'sim_year_range'=>$nl_flags->{'sim_year_range'});
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_year_last_cropcal_cultivar_gdds',
+                'sim_year'=>$nl_flags->{'sim_year'},
+                'sim_year_range'=>$nl_flags->{'sim_year_range'});
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'model_year_align_cropcal_cultivar_gdds',
+                'sim_year'=>$nl_flags->{'sim_year'},
+                'sim_year_range'=>$nl_flags->{'sim_year_range'});
+
+    # Do not allow maturity requirements to change over time if stream_fldFileName_gdd20_baseline is provided. That would be nonsensical.
+    if ( $nl->get_value('stream_year_first_cropcal_cultivar_gdds') !=
+        $nl->get_value('stream_year_last_cropcal_cultivar_gdds')
+        and !&string_is_undef_or_empty($gdd20_baseline_file) ) {
+      $log->fatal_error("If cropcals_rx_adapt is true (i.e., stream_fldFileName_gdd20_baseline is provided), baseline maturity requirements are allowed to vary over time (i.e., stream_year_first_cropcal_cultivar_gdds and stream_year_last_cropcal_cultivar_gdds must be the same)." );
+    }
+  }
+
+  # If running with prescribed crop calendars, certain files must be provided
+  my $generate_crop_gdds = $nl->get_value('generate_crop_gdds') ;
+  if ( &value_is_true($cropcals_rx) or &value_is_true($cropcals_rx_adapt) ) {
+    if ( &string_is_undef_or_empty($swindow_start_file) or &string_is_undef_or_empty($swindow_end_file) ) {
+      $log->fatal_error("If cropcals_rx or cropcals_rx_adapt is true, sowing window start and end files must be provided. To specify exact sowing dates, use the same file." );
+    }
+    if ( &string_is_undef_or_empty($gdd_file) and (! &value_is_true($generate_crop_gdds)) ){
+      $log->fatal_error("If cropcals_rx or cropcals_rx_adapt is true and generate_crop_gdds is false, maturity requirement file stream_fldFileName_cultivar_gdds must be provided" );
+    }
+  }
+
+  # Option checks
+  if ( &string_is_undef_or_empty($gdd_file) and ! &string_is_undef_or_empty($gdd20_baseline_file) ) {
+      $log->fatal_error("If not providing stream_fldFileName_cultivar_gdds, don't provide stream_fldFileName_gdd20_baseline");
+  }
+  if ( &value_is_true($generate_crop_gdds) ) {
+      my $use_mxmat = $nl->get_value('use_mxmat') ;
+      if ( &value_is_true($use_mxmat) ) {
+          $log->fatal_error("If generate_crop_gdds is true, you must also set use_mxmat to false" );
+      }
+      if ( &string_is_undef_or_empty($swindow_start_file) or &string_is_undef_or_empty($swindow_end_file) ) {
+          $log->fatal_error("If generate_crop_gdds is true, you must specify stream_fldFileName_swindow_start and stream_fldFileName_swindow_end")
+      }
+      if ( $swindow_start_file ne $swindow_end_file ) {
+          $log->fatal_error("If generate_crop_gdds is true, you must specify exact sowing dates by setting stream_fldFileName_swindow_start and stream_fldFileName_swindow_end to the same file")
+      }
+      if ( ! &string_is_undef_or_empty($gdd_file) ) {
+          $log->fatal_error("If generate_crop_gdds is true, do not specify stream_fldFileName_cultivar_gdds")
+      }
+      if ( ! &string_is_undef_or_empty($gdd20_baseline_file) ) {
+          $log->fatal_error("If generate_crop_gdds is true, do not specify stream_fldFileName_gdd20_baseline")
+      }
   }
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_logic_soilwater_movement {
-  # soilwater_movement require clm4_5/clm5_0
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'soilwater_movement_method' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'upper_boundary_condition' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'soilwater_movement_method' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'upper_boundary_condition' );
 
-    my $soilmtd = $nl->get_value("soilwater_movement_method");
-    my $use_bed = $nl->get_value('use_bedrock'              );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 
-  'lower_boundary_condition', 'vichydro'=>$nl_flags->{'vichydro'},
-  'soilwater_movement_method'=>$soilmtd, 'use_bedrock'=>$use_bed
- );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'dtmin' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'verySmall' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'xTolerUpper' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'xTolerLower' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'expensive' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'inexpensive' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'flux_calculation' );
-  }
+  my $soilmtd = $nl->get_value("soilwater_movement_method");
+  my $use_bed = $nl->get_value('use_bedrock'              );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
+              'lower_boundary_condition', 'vichydro'=>$nl_flags->{'vichydro'},
+              'soilwater_movement_method'=>$soilmtd, 'use_bedrock'=>$use_bed
+             );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'dtmin' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'verySmall' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'xTolerUpper' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'xTolerLower' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'expensive' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'inexpensive' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'flux_calculation' );
 }
-#-------------------------------------------------------------------------------
-
-sub setup_logic_century_soilbgcdecompcascade {
-  #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
-
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") &&
-       (&value_is_true($nl->get_value('use_cn')) || &value_is_true($nl->get_value('use_fates'))) &&
-       &value_is_true($nl->get_value('use_century_decomp')) ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'initial_Cstocks',
-                'use_cn' => $nl->get_value('use_cn'), 'use_fates' => $nl->get_value('use_fates'),
-                'use_century_decomp' => $nl->get_value('use_century_decomp') );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'initial_Cstocks_depth', 
-                'use_cn' => $nl->get_value('use_cn'), 'use_fates' => $nl->get_value('use_fates'),
-                'use_century_decomp' => $nl->get_value('use_century_decomp') ); 
-  }
-}
-
 #-------------------------------------------------------------------------------
 
 sub setup_logic_cnvegcarbonstate {
   #  MUST be AFTER: setup_logic_dynamic_plant_nitrogen_alloc as depends on mm_nuptake_opt which is set there
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") && &value_is_true($nl->get_value('use_cn')) ) {
+  if ( &value_is_true($nl->get_value('use_cn')) ) {
     my $mmnuptake = $nl->get_value('mm_nuptake_opt');
     if ( ! defined($mmnuptake) ) { $mmnuptake = ".false."; }
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'initial_vegC', 
+    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'initial_vegC',
                 'use_cn' => $nl->get_value('use_cn'), 'mm_nuptake_opt' => $mmnuptake );
+  }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_cngeneral {
+  # Must be set after setup_logic_co2_type
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  if ( &value_is_true($nl->get_value('use_cn')) ) {
+    if ( &value_is_true($nl->get_value('use_crop')) ) {
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'dribble_crophrv_xsmrpool_2atm',
+                   'co2_type' => remove_leading_and_trailing_quotes($nl->get_value('co2_type')),
+                   'use_crop' => $nl->get_value('use_crop')  );
+    } else {
+      if ( defined($nl->get_value('dribble_crophrv_xsmrpool_2atm')) ) {
+        $log->fatal_error("When CROP is NOT on dribble_crophrv_xsmrpool_2atm can NOT be set\n" );
+      }
+    }
+  } else {
+    if ( defined($nl->get_value('reseed_dead_plants')) ||
+         defined($nl->get_value('dribble_crophrv_xsmrpool_2atm'))   ) {
+             $log->fatal_error("When CN is not on none of the following can be set: ,\n" .
+                  "dribble_crophrv_xsmrpool_2atm nor reseed_dead_plantsr\n" .
+                  "(eg. don't use these options with SP mode).");
+    }
+  }
+  if ( &value_is_true($nl->get_value('reseed_dead_plants')) &&
+       &remove_leading_and_trailing_quotes($nl_flags->{'clm_start_type'}) eq "branch") {
+      $log->fatal_error("reseed_dead_plants MUST be .false. in a branch run");
   }
 }
 
@@ -3561,43 +4690,47 @@ sub setup_logic_cnvegcarbonstate {
 
 sub setup_logic_rooting_profile {
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'rooting_profile_method_water' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'rooting_profile_method_carbon' );
-  }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'rooting_profile_method_water' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'rooting_profile_method_carbon' );
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_logic_friction_vel {
-  #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  # Must be after canopyfluxes so that use_biomass_heat_storage will be set
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'zetamaxstable' );
-  }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'zetamaxstable',
+     'use_biomass_heat_storage'=>$nl_flags->{'use_biomass_heat_storage'}, 'phys'=>$nl_flags->{'phys'} );
 }
 
 #-------------------------------------------------------------------------------
 
 sub setup_logic_soil_resis {
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'soil_resis_method' );
-  }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'soil_resis_method' );
 }
-#-------------------------------------------------------------------------------
 
 sub setup_logic_canopyfluxes {
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_undercanopy_stability' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_undercanopy_stability' );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'itmax_canopy_fluxes',
+              'structure'=>$nl_flags->{'structure'});
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_biomass_heat_storage',
+              'use_fates'=>$nl_flags->{'use_fates'}, 'phys'=>$nl_flags->{'phys'} );
+  if ( &value_is_true($nl->get_value('use_biomass_heat_storage') ) && &value_is_true( $nl_flags->{'use_fates'}) ) {
+     $log->fatal_error('use_biomass_heat_storage can NOT be set to true when fates is on');
+  }
+  if ( &value_is_true($nl->get_value('use_biomass_heat_storage')) ) {
+     $nl_flags->{'use_biomass_heat_storage'} = ".true.";
+  } else {
+     $nl_flags->{'use_biomass_heat_storage'} = ".false.";
   }
 }
 
@@ -3605,13 +4738,9 @@ sub setup_logic_canopyfluxes {
 
 sub setup_logic_canopyhydrology {
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'interception_fraction' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'maximum_leaf_wetted_fraction' );
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_clm5_fpi' );
-  }
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_clm5_fpi' );
 }
 
 #-------------------------------------------------------------------------------
@@ -3620,32 +4749,90 @@ sub setup_logic_snowpack {
   #
   # Snowpack related options
   #
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-  if ($physv->as_long() >= $physv->as_long("clm4_5")) {
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'nlevsno');
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'h2osno_max');
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'int_snow_max');
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'n_melt_glcmec');
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'wind_dependent_snow_density');
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_overburden_compaction_method');
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'lotmp_snowdensity_method');
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'upplim_destruct_metamorph');
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fresh_snw_rds_max');
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'reset_snow');
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'reset_snow_glc');
-    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'reset_snow_glc_ela');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'nlevsno',
+              'structure'=>$nl_flags->{'structure'});
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'h2osno_max',
+              'structure'=>$nl_flags->{'structure'});
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'wind_dependent_snow_density');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_overburden_compaction_method');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'lotmp_snowdensity_method');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'reset_snow');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'reset_snow_glc');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'reset_snow_glc_ela');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_dzmin_1');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_dzmin_2');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_dzmax_l_1');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_dzmax_l_2');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_dzmax_u_1');
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'snow_dzmax_u_2');
 
-    if (remove_leading_and_trailing_quotes($nl->get_value('snow_overburden_compaction_method')) eq 'Vionnet2012') {
-       # overburden_compress_tfactor isn't used if we're using the Vionnet2012
-       # snow overburden compaction method, so make sure the user hasn't tried
-       # to set it
-       if (defined($nl->get_value('overburden_compress_tfactor'))) {
-          $log->fatal_error('overburden_compress_tfactor is set, but does not apply when using snow_overburden_compaction_method=Vionnet2012');
-       }
-    } else {
-       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'overburden_compress_tfactor');
-    }
+  my $dzmin1 = $nl->get_value('snow_dzmin_1');
+  my $dzmin2 = $nl->get_value('snow_dzmin_2');
+  my $dzmax_l1 = $nl->get_value('snow_dzmax_l_1');
+  my $dzmax_l2 = $nl->get_value('snow_dzmax_l_2');
+  my $dzmax_u1 = $nl->get_value('snow_dzmax_u_1');
+  my $dzmax_u2 = $nl->get_value('snow_dzmax_u_2');
+
+  if ($dzmin1 != 0.01 || $dzmin2 != 0.015 || $dzmax_u1 != 0.02 || $dzmax_u2 != 0.05 || $dzmax_l1 != 0.03 || $dzmax_l2 != 0.07) {
+     $log->warning("Setting any of the following namelist variables to NON DEFAULT values remains untested as of Sep 6, 2019: snow_dzmin_1 & 2, snow_dzmax_u_1 & 2, snow_dzmax_l_1 & 2." );
+     $log->warning("Leave these variables unspecified in user_nl_clm in order to use the default values." );
+  }
+  if ($dzmin1 <= 0.0 || $dzmin2 <= 0.0 || $dzmax_u1 <= 0.0 || $dzmax_u2 <= 0.0 || $dzmax_l1 <= 0.0 || $dzmax_l2 <= 0.0) {
+     $log->fatal_error('One or more of the snow_dzmin_* and/or snow_dzmax_* were set incorrectly to be <= 0');
+  }
+  if ($dzmin2 <= $dzmin1) {
+     $log->fatal_error('snow_dzmin_2 was set incorrectly to be <= snow_dzmin_1');
+  }
+  if ($dzmax_l2 <= $dzmax_l1) {
+     $log->fatal_error('snow_dzmax_l_2 was set incorrectly to be <= snow_dzmax_l_1');
+  }
+  if ($dzmax_u2 <= $dzmax_u1) {
+     $log->fatal_error('snow_dzmax_u_2 was set incorrectly to be <= snow_dzmax_u_1');
+  }
+  if ($dzmin1 >= $dzmax_u1) {
+     $log->fatal_error('snow_dzmin_1 was set incorrectly to be >= snow_dzmax_u_1');
+  }
+  if ($dzmin2 >= $dzmax_u2) {
+     $log->fatal_error('snow_dzmin_2 was set incorrectly to be >= snow_dzmax_u_2');
+  }
+  if ($dzmax_u1 >= $dzmax_l1) {
+     $log->fatal_error('snow_dzmax_u_1 was set incorrectly to be >= snow_dzmax_l_1');
+  }
+  if ($dzmax_u2 >= $dzmax_l2) {
+     $log->fatal_error('snow_dzmax_u_2 was set incorrectly to be >= snow_dzmax_l_2');
+  }
+
+  if (remove_leading_and_trailing_quotes($nl->get_value('snow_overburden_compaction_method')) eq 'Vionnet2012') {
+     # overburden_compress_tfactor isn't used if we're using the Vionnet2012
+     # snow overburden compaction method, so make sure the user hasn't tried
+     # to set it
+     if (defined($nl->get_value('overburden_compress_tfactor'))) {
+        $log->fatal_error('overburden_compress_tfactor is set, but does not apply when using snow_overburden_compaction_method=Vionnet2012');
+     }
+  } else {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'overburden_compress_tfactor');
+  }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_scf_SwensonLawrence2012 {
+   # Options related to the SwensonLawrence2012 snow cover fraction method
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  if (remove_leading_and_trailing_quotes($nl->get_value('snow_cover_fraction_method')) eq 'SwensonLawrence2012') {
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'int_snow_max');
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'n_melt_glcmec');
+  }
+  else {
+     if (defined($nl->get_value('int_snow_max'))) {
+        $log->fatal_error('int_snow_max is set, but only applies for snow_cover_fraction_method=SwensonLawrence2012');
+     }
+     if (defined($nl->get_value('n_melt_glcmec'))) {
+        $log->fatal_error('n_melt_glcmec is set, but only applies for snow_cover_fraction_method=SwensonLawrence2012');
+     }
   }
 }
 
@@ -3655,36 +4842,34 @@ sub setup_logic_atm_forcing {
    #
    # Options related to atmospheric forcings
    #
-   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-   if ($physv->as_long() >= $physv->as_long("clm4_5")) {
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'glcmec_downscale_longwave');
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'repartition_rain_snow');
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'lapse_rate');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'glcmec_downscale_longwave');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'repartition_rain_snow');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'lapse_rate');
 
-      my $var;
+   my $var;
 
-      foreach $var ("lapse_rate_longwave",
-                    "longwave_downscaling_limit") {
-         if ( &value_is_true($nl->get_value("glcmec_downscale_longwave")) ) {
-            add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
-         } else {
-            if (defined($nl->get_value($var))) {
-               $log->fatal_error("$var can only be set if glcmec_downscale_longwave is true");
-            }
+   foreach $var ("lapse_rate_longwave",
+                 "longwave_downscaling_limit") {
+      if ( &value_is_true($nl->get_value("glcmec_downscale_longwave")) ) {
+         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
+      } else {
+         if (defined($nl->get_value($var))) {
+            $log->fatal_error("$var can only be set if glcmec_downscale_longwave is true");
          }
       }
+   }
 
-      foreach $var ("precip_repartition_glc_all_snow_t",
-                    "precip_repartition_glc_all_rain_t",
-                    "precip_repartition_nonglc_all_snow_t",
-                    "precip_repartition_nonglc_all_rain_t") {
-         if ( &value_is_true($nl->get_value("repartition_rain_snow")) ){
-            add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
-         } else {
-            if (defined($nl->get_value($var))) {
-               $log->fatal_error("$var can only be set if repartition_rain_snow is true");
-            }
+   foreach $var ("precip_repartition_glc_all_snow_t",
+                 "precip_repartition_glc_all_rain_t",
+                 "precip_repartition_nonglc_all_snow_t",
+                 "precip_repartition_nonglc_all_rain_t") {
+      if ( &value_is_true($nl->get_value("repartition_rain_snow")) ) {
+         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
+      } else {
+         if (defined($nl->get_value($var))) {
+            $log->fatal_error("$var can only be set if repartition_rain_snow is true");
          }
       }
    }
@@ -3696,10 +4881,26 @@ sub setup_logic_lnd2atm {
    #
    # Options related to fields sent to atmosphere
    #
-   my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-   if ($physv->as_long() >= $physv->as_long("clm4_5")) {
-      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'melt_non_icesheet_ice_runoff');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'melt_non_icesheet_ice_runoff');
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_initinterp {
+   #
+   # Options related to init_interp
+   #
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+   my $var = 'init_interp_method';
+   if ( &value_is_true($nl->get_value("use_init_interp"))) {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var);
+   } else {
+      if (defined($nl->get_value($var))) {
+         $log->fatal_error("$var can only be set if use_init_interp is true");
+      }
    }
 }
 
@@ -3709,33 +4910,486 @@ sub setup_logic_fates {
     #
     # Set some default options related to Ecosystem Demography
     #
-    my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+    my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
-    if ($physv->as_long() >= $physv->as_long("clm4_5") && &value_is_true( $nl_flags->{'use_fates'})  ) {
+    if (&value_is_true( $nl_flags->{'use_fates'})  ) {
         add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'fates_paramfile', 'phys'=>$nl_flags->{'phys'});
-        my @list  = (  "use_fates_spitfire", "use_fates_planthydro", "use_fates_ed_st3", "use_fates_ed_prescribed_phys", 
-                       "use_fates_inventory_init", "use_fates_logging" );
+        my @list  = (  "fates_spitfire_mode", "use_fates_planthydro", "use_fates_ed_st3", "use_fates_ed_prescribed_phys",
+                       "use_fates_inventory_init","fates_seeddisp_cadence","fates_history_dimlevel",
+                       "fates_harvest_mode","fates_parteh_mode", "use_fates_cohort_age_tracking","use_fates_tree_damage",
+                       "use_fates_daylength_factor", "fates_photosynth_acclimation", "fates_stomatal_model",
+                       "fates_stomatal_assimilation", "fates_leafresp_model", "fates_cstarvation_model",
+                       "fates_regeneration_model", "fates_hydro_solver", "fates_radiation_model", "fates_electron_transport_model"
+                    );
+
         foreach my $var ( @list ) {
- 	  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 'use_fates'=>$nl_flags->{'use_fates'} );
+           add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 'use_fates'=>$nl_flags->{'use_fates'},
+                       'use_fates_sp'=>$nl_flags->{'use_fates_sp'} );
+        }
+
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_fates_potentialveg', 'use_fates'=>$nl_flags->{'use_fates'});
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_fates_lupft', 'use_fates'=>$nl_flags->{'use_fates'});
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_fates_luh', 'use_fates'=>$nl_flags->{'use_fates'},
+                    'use_fates_lupft'=>$nl->get_value('use_fates_lupft'),
+                    'use_fates_potentialveg'=>$nl->get_value('use_fates_potentialveg'),
+                    'fates_harvest_mode'=>remove_leading_and_trailing_quotes($nl->get_value('fates_harvest_mode')) );
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_fates_nocomp', 'use_fates'=>$nl_flags->{'use_fates'},
+                    'use_fates_lupft'=>$nl->get_value('use_fates_lupft'),
+                    'use_fates_sp'=>$nl_flags->{'use_fates_sp'} );
+        add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_fates_fixed_biogeog', 'use_fates'=>$nl_flags->{'use_fates'},
+                    'use_fates_lupft'=>$nl->get_value('use_fates_lupft'),
+                    'use_fates_sp'=>$nl_flags->{'use_fates_sp'} );
+
+        my $suplnitro = $nl->get_value('suplnitro');
+        my $parteh_mode = $nl->get_value('fates_parteh_mode');
+        if ( ($parteh_mode == 1) &&  ($suplnitro !~ /ALL/) && not &value_is_true( $nl_flags->{'use_fates_sp'}) ) {
+          $log->fatal_error("supplemental Nitrogen (suplnitro) is NOT set to ALL, FATES is on, " .
+                            "but and FATES-SP is not active, but fates_parteh_mode is 1, so Nitrogen is not active" .
+                            "Change suplnitro back to ALL");
+        }
+
+        # For FATES SP mode make sure no-competetiion, and fixed-biogeography are also set
+        # And also check for other settings that can't be trigged on as well
+        #
+        if ( &value_is_true($nl_flags->{'use_fates_sp'}) ) {
+           my @list = ( "use_fates_nocomp", "use_fates_fixed_biogeog" );
+           foreach my $var ( @list ) {
+                if ( ! &value_is_true($nl->get_value($var)) ) {
+                   $log->fatal_error("$var is required when FATES SP is on (use_fates_sp)" );
+                }
+           }
+           # spit-fire can't be on with FATES SP mode is active
+           if ( $nl->get_value('fates_spitfire_mode') > 0 ) {
+                 $log->fatal_error('fates_spitfire_mode can NOT be set to greater than 0 when use_fates_sp is true');
+           }
+
+           # fates landuse can't be on with FATES SP mode is active
+           if ( &value_is_true($nl->get_value('use_fates_luh')) ) {
+                $log->fatal_error('use_fates_luh can NOT be true when use_fates_sp is true');
+           }
+
+           # hydro isn't currently supported to work when FATES SP mode is active
+           if (&value_is_true( $nl->get_value('use_fates_planthydro') )) {
+                 $log->fatal_error('fates sp mode is currently not supported to work with fates hydro');
+           }
         }
         my $var = "use_fates_inventory_init";
         if ( defined($nl->get_value($var))  ) {
            if ( &value_is_true($nl->get_value($var)) ) {
               $var = "fates_inventory_ctrl_filename";
+              my $fname = remove_leading_and_trailing_quotes( $nl->get_value($var) );
               if ( ! defined($nl->get_value($var))  ) {
                  $log->fatal_error("$var is required when use_fates_inventory_init is set" );
-              } elsif ( ! -f "$nl->get_value($var)" ) {
-                 $log->fatal_error("$var does NOT point to a valid filename" );
+              }
+           }
+        }
+        # make sure that fates landuse x pft mode has the necessary run mode configurations
+        my $var = "use_fates_lupft";
+        if ( defined($nl->get_value($var))  ) {
+          if ( &value_is_true($nl->get_value($var)) ) {
+            my @list = ( "use_fates_luh", "use_fates_nocomp", "use_fates_fixed_biogeog" );
+            foreach my $var ( @list ) {
+              if ( ! &value_is_true($nl->get_value($var)) ) {
+                $log->fatal_error("$var is required when use_fates_lupft is true" );
+              }
+            }
+          }
+        }
+        # Check that both FaTES-SP and FATES ST3 aren't both on
+        my $var = "use_fates_ed_st3";
+        if ( defined($nl->get_value($var))  ) {
+           if ( &value_is_true($nl->get_value($var)) && &value_is_true($nl_flags->{'use_fates_sp'}) ) {
+              $log->fatal_error("$var can NOT also be true with use_fates_sp true" );
+           }
+        }
+        # check that fates landuse change mode has the necessary luh2 landuse timeseries data
+        # and add the default if not defined.  Do not add default if use_fates_potentialveg is true.
+        # If fixed biogeography is on, make sure that flandusepftdat is avilable.
+        my $var = "use_fates_luh";
+        if ( defined($nl->get_value($var))  ) {
+           if ( &value_is_true($nl->get_value($var)) ) {
+              $var = "use_fates_potentialveg";
+              if ( defined($nl->get_value($var))  ) {
+                 if ( ! &value_is_true($nl->get_value($var)) ) {
+                    $var = "fluh_timeseries";
+                    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 'use_fates'=>$nl_flags->{'use_fates'},
+                                'hgrid'=>$nl_flags->{'res'}, 'sim_year_range'=>$nl_flags->{'sim_year_range'});
+                    my $fname = remove_leading_and_trailing_quotes( $nl->get_value($var) );
+                    if ( ! defined($nl->get_value($var))  ) {
+                       $log->fatal_error("$var is required when use_fates_luh is set and use_fates_potentialveg is false" );
+                    }
+                 }
+              }
+              $var = "use_fates_fixed_biogeog";
+              if ( defined($nl->get_value($var))  ) {
+                 if ( &value_is_true($nl->get_value($var)) ) {
+                    $var = "flandusepftdat";
+                    add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var, 'use_fates'=>$nl_flags->{'use_fates'},
+                                'phys'=>$nl_flags->{'phys'}, 'hgrid'=>$nl_flags->{'res'}, nofail=>1 );
+                    my $fname = remove_leading_and_trailing_quotes( $nl->get_value($var) );
+                    if ( ! defined($nl->get_value($var))  ) {
+                      $log->fatal_error("$var is required when use_fates_luh and use_fates_fixed_biogeog is set" );
+                    }
+                 }
+              }
+           }
+        }
+        # check that fates landuse is on and harvest mode is off when potential veg switch is true
+        my $var = "use_fates_potentialveg";
+        if ( defined($nl->get_value($var))  ) {
+           if ( &value_is_true($nl->get_value($var)) ) {
+              if ( ! &value_is_true($nl->get_value('use_fates_luh')) ) {
+                $log->fatal_error("use_fates_luh must be true when $var is true" );
+              }
+              my $var = remove_leading_and_trailing_quotes($nl->get_value('fates_harvest_mode'));
+              if ( $var ne 'no_harvest') {
+                $log->fatal_error("fates_harvest_mode set to $var.  It must set to no_harvest when use_potential_veg is true." );
+              }
+              my $var = "fluh_timeseries";
+              if ( defined($nl->get_value($var))  ) {
+                 $log->fatal_error("fluh_timeseries can not be defined when use_fates_potentialveg is true" );
+              }
+            }
+        }
+        # Check fates_harvest_mode compatibility
+        my $var = "fates_harvest_mode";
+        if ( defined($nl->get_value($var))  ) {
+           # using fates_harvest mode with raw luh2 harvest data
+           my $mode = remove_leading_and_trailing_quotes($nl->get_value($var));
+           if ( $mode eq 'luhdata_area' || $mode  eq 'luhdata_mass' ) {
+              # Make sure that use_fates_luh is true when using raw fates luh2 harvest data
+              if ( ! &value_is_true($nl->get_value('use_fates_luh')) ) {
+                $log->fatal_error("use_fates_luh is required to be true when $var is luhdata_mass or luhdata_area" );
+              }
+           } elsif ( $mode  eq 'landuse_timeseries' ) {
+              # Check to make sure that the user set the flanduse_timeseries file
+              # Since the flanduse_timeseries logic checking is upstream of the fates logic,
+              # don't add the default here.  The onus is on the user to match the correct timeseries
+              # data to the correct surface dataset resolution
+              my $var = "flanduse_timeseries";
+              my $fname = remove_leading_and_trailing_quotes( $nl->get_value($var) );
+              if ( ! defined($nl->get_value($var))  ) {
+                $log->fatal_error("$var is required when fates_harvest_mode is landuse_timeseries" );
               }
            }
         }
     }
 }
 
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_cnmatrix {
+    #
+    # Set some default options related to the CN Matrix options
+    #
+    my ($opts, $nl_flags, $definition, $defaults, $nl, $envxml_ref) = @_;
+
+    my @matrixlist = ( "use_matrixcn", "hist_wrt_matrixcn_diag" );
+    foreach my $var ( @matrixlist ) {
+      add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var
+                , 'use_fates'=>$nl_flags->{'use_fates'}, 'bgc_mode'=>$nl_flags->{'bgc_mode'}
+                , 'phys'=>$nl_flags->{'phys'}, 'use_soil_matrixcn'=>$nl_flags->{'use_soil_matrixcn'},
+                , 'spinup_matrixcn'=>$nl_flags->{'spinup_matrixcn'}, 'clm_accelerated_spinup'=>$nl_flags->{'clm_accelerated_spinup'} );
+    }
+    @matrixlist = ( "use_matrixcn", "use_soil_matrixcn", "hist_wrt_matrixcn_diag", "spinup_matrixcn" );
+    # Matrix items can't be on for OMP_NUM_THREADS (also known as NTHRDS_LND) > 1
+    my $var_xml = "OMP_NUM_THREADS";
+    my $val_xml = $ENV{$var_xml};
+    if ( $val_xml > 1) {
+       foreach my $var ( @matrixlist ) {
+          if ( &value_is_true($nl->get_value($var)) ) {
+             $log->warning("$var and $var_xml > 1 (in this case $val_xml) causes a clm threading test to FAIL (as of 2024/7/10), so use at your own risk." );
+          }
+       }
+    }
+
+    # Matrix items can't be on for transient
+    if (not string_is_undef_or_empty($nl->get_value('flanduse_timeseries'))) {
+       foreach my $var ( @matrixlist ) {
+          if ( &value_is_true($nl->get_value($var)) ) {
+             $log->warning("$var may FAIL with balance error in transient mode" );
+          }
+       }
+    }
+    # Matrix items can't be on for SP mode
+    if ( $nl_flags->{'bgc_mode'} eq "sp" ) {
+       foreach my $var ( @matrixlist ) {
+          if ( &value_is_true($nl->get_value($var)) ) {
+             $log->fatal_error("$var can NOT be on for SP mode" );
+          }
+       }
+    # Matrix items can't be on for FATES
+    } elsif ( $nl_flags->{'bgc_mode'} eq "fates" ) {
+       foreach my $var ( @matrixlist ) {
+          if ( &value_is_true($nl->get_value($var)) ) {
+             $log->fatal_error("$var can NOT be on with FATES" );
+          }
+       }
+    # Otherwise for CN or BGC mode
+    } else {
+      # TODO (slevis 2023/12/1) The next two if statements do nothing. Erik K and Sam L found that
+      #      for_testing_use_second_grain_pool and for_testing_use_repr_structure_pool
+      #      are empty rather than .true. or .false., but we did not get to the bottom
+      #      of why, yet. The same error-check in the code does get triggered at run-time,
+      #      so we will not pursue fixing this right now.
+      # If matrixcn is on, for_testing_use_second_grain_pool and for_testing_use_repr_structure_pool must be off
+      if ( &value_is_true($nl->get_value("use_matrixcn")) && &value_is_true($nl_flags->{"for_testing_use_second_grain_pool"}) ) {
+         $log->fatal_error("for_testing_use_second_grain_pool can NOT be on when use_matrixcn is on" );
+      }
+      if ( &value_is_true($nl->get_value("use_matrixcn")) && &value_is_true($nl_flags->{"for_testing_use_repr_structure_pool"}) ) {
+         $log->fatal_error("for_testing_use_repr_structure_pool can NOT be on when use_matrixcn is on" );
+      }
+      # If both matrixcn and soil_matrix are off hist_wrt_matrixcn_diag can't be on
+      if ( ! &value_is_true($nl->get_value("use_matrixcn")) && ! &value_is_true($nl_flags->{"use_soil_matrixcn"}) ) {
+         my $var = "hist_wrt_matrixcn_diag";
+         if ( &value_is_true($nl->get_value($var)) ) {
+            $log->fatal_error("$var can NOT be on when both use_matrixcn and use_soil_matrixcn are off" );
+         }
+      }
+      # If soil_matrix is off spinup_matrixcn can't be on
+      if ( ! &value_is_true($nl_flags->{"use_soil_matrixcn"}) ) {
+         my $var = "spinup_matrixcn";
+         if ( &value_is_true($nl->get_value($var)) ) {
+            $log->fatal_error("$var can NOT be on when use_soil_matrixcn is off" );
+         }
+      }
+    }
+    # if soil matrix is on and spinup is on, set spinup specific variables
+    my @spinup_vars = ( "nyr_forcing", "nyr_sasu", "iloop_avg" );
+    foreach my $var ( @spinup_vars ) {
+       if ( &value_is_true($nl_flags->{"use_soil_matrixcn"}) && &value_is_true($nl_flags->{'spinup_matrixcn'}) ) {
+          if ( $var ne "nyr_sasu" ) {
+             add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+                       , 'phys'=>$nl_flags->{'phys'}, 'spinup_matrixcn'=>$nl_flags->{'spinup_matrixcn'} );
+          } else {
+             # Set SASU spinup period to nyr_forcing (slow mode) by default
+             add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+                       , 'val'=>$nl->get_value("nyr_forcing") );
+          }
+          my $val = $nl->get_value($var);
+          if ( $val == -999 && ($var eq "iloop_avg") ) { next; }  # iloop_avg can be special flag value
+          if ( $val < 1 ) {
+            $log->fatal_error("$var can NOT be negative or zero" );
+          }
+       } else {
+          my $val = $nl->get_value($var);
+          if ( defined($val) ) {
+             $log->fatal_error("$var can NOT be set when use_soil_matrixcn and isspsinup are off" );
+          }
+       }
+    }
+    if ( &value_is_true($nl_flags->{"use_soil_matrixcn"}) && &value_is_true($nl_flags->{'spinup_matrixcn'}) ) {
+       my $nyr_forcing = $nl->get_value('nyr_forcing');
+       my $nyr_sasu    = $nl->get_value('nyr_sasu');
+       if ( $nyr_sasu > $nyr_forcing ) {
+          $log->fatal_error("nyr_sasu can NOT be greater than nyr_forcing" );
+       }
+    }
+}
+
+#-------------------------------------------------------------------------------
+sub setup_logic_exice {
+  #
+  # excess ice streams, must be set before initial conditions
+  #
+  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_excess_ice', 'phys'=>$physv->as_string());
+  my $use_exice = $nl->get_value( 'use_excess_ice' );
+  # Put use_exice into nl_flags so can be referenced later
+  if ( value_is_true($use_exice) ) {
+     $nl_flags->{'use_excess_ice'} = ".true.";
+  } else {
+     $nl_flags->{'use_excess_ice'} = ".false.";
+  }
+}
+
+#-------------------------------------------------------------------------------
+sub setup_logic_exice_streams {
+  #
+  # excess ice streams
+  # Run after initial conditions found as well as after setup_logic_exice
+  #
+  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my $use_exice = $nl_flags->{'use_excess_ice'};
+  my $excess_ice_on_finidat = $nl_flags->{'excess_ice_on_finidat'};
+  my $use_exice_streams = $nl->get_value( 'use_excess_ice_streams' );
+  my $finidat = $nl->get_value('finidat');
+  # If coldstart and use_excess_ice is on:
+  if ( ( (not defined($use_exice_streams)) && value_is_true($use_exice) ) && string_is_undef_or_empty($finidat) ) {
+     $nl->set_variable_value('exice_streams', 'use_excess_ice_streams' , '.true.');
+     $use_exice_streams = '.true.';
+  # If an finidat file was selected and use_excess_ice is on:
+  } elsif ( (not defined($use_exice_streams)) && value_is_true($use_exice) && (not value_is_true($excess_ice_on_finidat)) ) {
+     $nl->set_variable_value('exice_streams', 'use_excess_ice_streams' , '.true.');
+     $use_exice_streams = '.true.';
+  # if excess ice is turned off
+  } elsif ( (not defined($use_exice_streams)) && (not value_is_true($use_exice)) ) {
+     $use_exice_streams = '.false.';
+  # Checking for cold clm_start_type and not finidat here since finidat can be not set set in branch/hybrid runs and
+  # These cases are handled in the restart routines in the model
+  } elsif ( defined($use_exice_streams) && (not value_is_true($use_exice_streams)) && value_is_true($use_exice) &&
+          ( $nl_flags->{'clm_start_type'} eq "'cold'" || $nl_flags->{'clm_start_type'} eq "'arb_ic'" )) {
+     $log->fatal_error("use_excess_ice_streams can NOT be FALSE when use_excess_ice is TRUE on the cold start" );
+  }
+
+  # Put use_exice_streams into nl_flags so can be referenced later
+  $nl_flags->{'use_excice_streams'} = $use_exice_streams;
+  # If excess ice streams is on
+  if (defined($use_exice_streams) && value_is_true($use_exice_streams)) {
+     # Can only be true if excess ice is also on, otherwise fail
+     if ( defined($use_exice) && (not value_is_true($use_exice)) ) {
+        $log->fatal_error("use_excess_ice_streams can NOT be TRUE when use_excess_ice is FALSE" );
+     }
+  # Otherwise if ice streams are off
+  } else {
+     my @list = ( "stream_meshfile_exice", "stream_fldfilename_exice" );
+     # fail is excess ice streams files are set
+     foreach my $var ( @list ) {
+        if ( defined($nl->get_value($var)) ) {
+           $log->fatal_error("$var should NOT be set when use_excess_ice_streams=FALSE" );
+        }
+     }
+     # mapalgo can only be none, if excess ice streams are off
+     my $map_algo = $nl->get_value("stream_mapalgo_exice");
+     if ( defined($map_algo) && ($map_algo ne "none") ) {
+        $log->fatal_error("stream_mapalgo_exice can ONLY be none when use_excess_ice_streams=FALSE" );
+     }
+  }
+  # If excess ice is on
+  if (defined($use_exice) && value_is_true($use_exice)) {
+     # IF nuopc driver and excess ice streams are on get the stream defaults
+     if (defined($use_exice_streams) && value_is_true($use_exice_streams)) {
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_exice');
+       add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_mapalgo_exice');
+       # If excess ice streams on, but NOT the NUOPC driver fail
+       if ( not $opts->{'driver'} eq "nuopc" ) {
+          $log->fatal_error("nuopc driver is required when use_excess_ice_streams is set to true" );
+       # NUOPC driver needs a mesh file
+       } else {
+          add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_meshfile_exice');
+       }
+     }
+  }
+
+
+} # end exice streams
+
+sub setup_logic_coldstart_temp {
+
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+  # set initial temperatures for excess ice gridcells: needs to be set whether excess ice is on or not
+
+  my $use_exice = $nl->get_value( 'use_excess_ice' );
+  my $finidat = $nl->get_value('finidat');
+
+  my @list = ( "excess_ice_coldstart_temp", "excess_ice_coldstart_depth" );
+
+  # Only needs to be set by the user if it's a coldstart
+  if ( ! string_is_undef_or_empty($finidat) ) {
+     foreach my $var ( @list ) {
+        my $val = $nl->get_value( $var );
+        if ( defined($val) ) {
+           $log->warning("$var only needs to be set if this is a cold-start, although InitCold is always called");
+        }
+     }
+  }
+
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'excess_ice_coldstart_temp',
+             'use_excess_ice'=>$use_exice);
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'excess_ice_coldstart_depth',
+             'use_excess_ice'=>$use_exice);
+
+  my $use_exice_streams = $nl_flags->{'use_excice_streams'};
+  my $exice_cs_temp = $nl->get_value( 'excess_ice_coldstart_temp' );
+  my $exice_cs_depth = $nl->get_value( 'excess_ice_coldstart_depth' );
+
+  if (defined($use_exice_streams) && value_is_true($use_exice_streams)) {
+     if (defined($exice_cs_depth) && $exice_cs_depth <= 0.0 ) {
+       $log->fatal_error("excess_ice_coldstart_depth is <= 0.0" );
+     }
+     if (defined($exice_cs_temp) && $exice_cs_temp >= 0.0 ) {
+       $log->fatal_error("excess_ice_coldstart_temp is >= 0.0, no excess ice will be present in this run" );
+     }
+  }
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_z0param {
+   #
+   # Set default z0 paramterization
+   #
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'z0param_method');
+
+   my $z0param_method = remove_leading_and_trailing_quotes($nl->get_value('z0param_method' ));
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'use_z0m_snowmelt',
+           'z0param_method'=>$z0param_method );
+
+   my $use_z0m_snowmelt = $nl->get_value( 'use_z0m_snowmelt' );
+
+   if ( $z0param_method eq "ZengWang2007" && defined($use_z0m_snowmelt) && value_is_true($use_z0m_snowmelt)) {
+      $log->fatal_error("use_z0m_snowmelt must be .false. when z0param_method = $z0param_method.\n $@");
+   }
+
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_misc {
+   #
+   # Set some misc options
+   #
+   my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+
+   if ( $opts->{'driver'} ne "nuopc" ) {
+      my $var = "force_send_to_atm";
+      my $val = $nl->get_value($var);
+      if ( defined($val) ) {
+         $log->fatal_error( "$var can only be set for the nuopc driver" );
+      }
+   }
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'for_testing_run_ncdiopio_tests');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'for_testing_use_second_grain_pool');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'for_testing_use_repr_structure_pool');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'for_testing_no_crop_seed_replenishment');
+   add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'hist_fields_list_file');
+}
+
+#-------------------------------------------------------------------------------
+
+sub setup_logic_prigent_roughness {
+  #
+  # The Prigent roughness stream data set read in if needed
+  #
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
+  my $var = "use_prigent_roughness";
+  my $dust_emis_method = remove_leading_and_trailing_quotes( $nl->get_value('dust_emis_method') );
+  add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, $var,
+              'dust_emis_method'=>$dust_emis_method );
+  my $use_prigent = $nl->get_value($var);
+  if ( &value_is_true($use_prigent) ) {
+     if ( $dust_emis_method ne "Leung_2023" ) {
+       # The Prigent dataset could be used for other purposes
+       # (such as roughness as in https://github.com/ESCOMP/CTSM/issues/2349)
+       $log->warning( "$var does NOT need to on without dust_emis_method being Leung_2023, it simply won't be used" );
+     }
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_fldfilename_prigentroughness' );
+     add_default($opts, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl, 'stream_meshfile_prigentroughness' );
+  } elsif ( $dust_emis_method eq "Leung_2023" ) {
+    # In the future we WILL allow it to be turned off for testing and Paleo work
+    # see: https://github.com/ESCOMP/CTSM/issues/2381)
+    $log->fatal_error("variable \"$var\" MUST be true when Leung_2023 dust emission method is being used" );
+  }
+}
+
 #-------------------------------------------------------------------------------
 
 sub write_output_files {
-  my ($opts, $nl_flags, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $defaults, $nl) = @_;
 
   my $note = "";
   my $var = "note";
@@ -3751,45 +5405,49 @@ sub write_output_files {
 
   # CLM component
   my @groups;
-  if ( $physv->as_long() == $physv->as_long("clm4_0") ) {
-    @groups = qw(clm_inparm);
-    # Eventually only list namelists that are actually used when CN on
-    #if ( $nl_flags->{'bgc_mode'}  eq "cn" ) {
-      push @groups, "ndepdyn_nml";
-    #}
-  } else {
 
-    @groups = qw(clm_inparm ndepdyn_nml popd_streams urbantv_streams light_streams
-                 lai_streams atm2lnd_inparm lnd2atm_inparm clm_canopyhydrology_inparm cnphenology
-                 clm_soilhydrology_inparm dynamic_subgrid cnvegcarbonstate
-                 finidat_consistency_checks dynpft_consistency_checks 
-                 clm_initinterp_inparm century_soilbgcdecompcascade
-                 soilhydrology_inparm luna friction_velocity mineral_nitrogen_dynamics
-                 soilwater_movement_inparm rooting_profile_inparm
-                 soil_resis_inparm  bgc_shared canopyfluxes_inparm aerosol
-                 clmu_inparm clm_soilstate_inparm clm_nitrogen clm_snowhydrology_inparm
-                 cnprecision_inparm clm_glacier_behavior crop irrigation_inparm);
+  @groups = qw(clm_inparm ndepdyn_nml popd_streams urbantv_streams light_streams
+               soil_moisture_streams lai_streams atm2lnd_inparm lnd2atm_inparm clm_canopyhydrology_inparm cnphenology
+               cropcal_streams megan_opts
+               clm_soilhydrology_inparm dynamic_subgrid cnvegcarbonstate
+               finidat_consistency_checks dynpft_consistency_checks
+               clm_initinterp_inparm century_soilbgcdecompcascade
+               soilhydrology_inparm luna friction_velocity mineral_nitrogen_dynamics
+               soilwater_movement_inparm rooting_profile_inparm
+               soil_resis_inparm  bgc_shared canopyfluxes_inparm aerosol
+               clmu_inparm clm_soilstate_inparm clm_nitrogen clm_snowhydrology_inparm hillslope_hydrology_inparm hillslope_properties_inparm
+               cnprecision_inparm clm_glacier_behavior crop_inparm irrigation_inparm
+               surfacealbedo_inparm water_tracers_inparm tillage_inparm);
 
-    #@groups = qw(clm_inparm clm_canopyhydrology_inparm clm_soilhydrology_inparm
-    #             finidat_consistency_checks dynpft_consistency_checks);
-    # Eventually only list namelists that are actually used when CN on
-    #if ( $nl_flags->{'bgc_mode'}  eq "cn" ) {
-    #  push @groups, qw(ndepdyn_nml popd_streams light_streams);
-    #}
-    if ( &value_is_true($nl_flags->{'use_lch4'}) ) {
-      push @groups, "ch4par_in";
-    }
-    if ( $physv->as_long() >= $physv->as_long("clm4_5") ) {
-      push @groups, "clm_humanindex_inparm";
-      push @groups, "cnmresp_inparm";
-      push @groups, "photosyns_inparm";
-      push @groups, "cnfire_inparm";
-      push @groups, "cn_general";
-      push @groups, "nitrif_inparm";
-      push @groups, "lifire_inparm";
-      push @groups, "ch4finundated";
-      push @groups, "clm_canopy_inparm";
-    }
+  #@groups = qw(clm_inparm clm_canopyhydrology_inparm clm_soilhydrology_inparm
+  #             finidat_consistency_checks dynpft_consistency_checks);
+  # Eventually only list namelists that are actually used when CN on
+  if ( &value_is_true($nl_flags->{'use_lch4'}) ) {
+     push @groups, "ch4par_in";
+  }
+  if ( $opts->{'driver'} eq "nuopc" ) {
+     push @groups, "ctsm_nuopc_cap";
+  }
+  push @groups, "clm_humanindex_inparm";
+  push @groups, "cnmresp_inparm";
+  push @groups, "cnfun_inparm";
+  push @groups, "photosyns_inparm";
+  push @groups, "cnfire_inparm";
+  push @groups, "cn_general";
+  push @groups, "nitrif_inparm";
+  push @groups, "lifire_inparm";
+  push @groups, "ch4finundated";
+  push @groups, "exice_streams";
+  push @groups, "clm_temperature_inparm";
+  push @groups, "soilbgc_decomp";
+  push @groups, "clm_canopy_inparm";
+  push @groups, "prigentroughness";
+  push @groups, "zendersoilerod";
+  if ( &value_is_true($nl_flags->{'use_fan'}) ) {
+    push @groups, "fan_nml";
+  }
+  if (remove_leading_and_trailing_quotes($nl->get_value('snow_cover_fraction_method')) eq 'SwensonLawrence2012') {
+     push @groups, "scf_swenson_lawrence_2012_inparm";
   }
 
   my $outfile;
@@ -3798,14 +5456,17 @@ sub write_output_files {
   $log->verbose_message("Writing clm namelist to $outfile");
 
   # Drydep, fire-emission or MEGAN namelist for driver
-  @groups = qw(drydep_inparm megan_emis_nl fire_emis_nl carma_inparm);
+  @groups = qw(drydep_inparm megan_emis_nl fire_emis_nl carma_inparm dust_emis_inparm);
+  if ( &value_is_true($nl_flags->{'use_fan'}) ) {
+    push @groups, "fan_inparm";
+  }
   $outfile = "$opts->{'dir'}/drv_flds_in";
   $nl->write($outfile, 'groups'=>\@groups, 'note'=>"$note" );
   $log->verbose_message("Writing @groups namelists to $outfile");
 }
 
 sub write_output_real_parameter_file {
-  my ($opts, $nl_flags, $definition, $defaults, $nl, $physv) = @_;
+  my ($opts, $nl_flags, $definition, $defaults, $nl) = @_;
 
   # Output real parameters
   if ( defined($opts->{'output_reals_filename'}) ) {
@@ -3884,8 +5545,8 @@ sub add_default {
 
   # check whether the variable has a value in the namelist object -- if so then skip to end
   my $val = $nl->get_variable_value($group, $var);
-  if (! defined $val) {
 
+  if (! defined $val) {
     # Look for a specified value in the options hash
 
     if (defined $settings{'val'}) {
@@ -3919,7 +5580,7 @@ sub add_default {
         }
       }
       else {
-        return;
+        return( 1 );
       }
     }
 
@@ -3935,7 +5596,7 @@ sub add_default {
       } else {
         if ($is_input_pathname eq 'abs') {
           $val = set_abs_filepath($val, $inputdata_rootdir);
-          if ( $test_files and ($val !~ /null/) and (! -f "$val") ) {
+          if ( $test_files and ($val !~ /null|none/) and (! -f "$val") ) {
             $log->fatal_error("file not found: $var = $val");
           }
         }
@@ -3954,6 +5615,7 @@ sub add_default {
     # set the value in the namelist
     $nl->set_variable_value($group, $var, $val);
   }
+  return( 0 );
 
 }
 
@@ -4008,11 +5670,12 @@ sub check_input_files {
                 my $pathname = $nl->get_variable_value($group, $var);
                 # Need to strip the quotes
                 $pathname =~ s/['"]//g;
-
+                next if ($pathname =~ /UNSET$/);
                 if ($input_pathname_type eq 'abs') {
                     if ($inputdata_rootdir) {
-                        #MV $pathname =~ s:$inputdata_rootdir::;
-                        print OUTFILE "$var = $pathname\n";
+                        if ( $pathname !~ /^\s*$/ ) {   # If pathname isn't blank or null
+                           print OUTFILE "$var = $pathname\n";
+                        }
                     }
                     else {
                         if (-e $pathname) {  # use -e rather than -f since the absolute pathname
@@ -4033,7 +5696,9 @@ sub check_input_files {
                     if ($inputdata_rootdir) {
                         $pathname = "$rootdir/$pathname";
                         #MV $pathname =~ s:$inputdata_rootdir::;
-                        print OUTFILE "$var = $pathname\n";
+                        if ( $pathname !~ /^\s*$/ ) {   # If pathname isn't blank or null
+                           print OUTFILE "$var = $pathname\n";
+                        }
                     }
                     else {
                         if (-f "$rootdir/$pathname") {
@@ -4100,10 +5765,10 @@ sub check_use_case_name {
   my $diestring = "bad use_case name $use_case, follow the conventions " .
                   "in namelist_files/use_cases/README\n";
   my $desc = "[a-zA-Z0-9]*";
-  my $rcp  = "rcp[0-9\.]+";
-  if (      $use_case =~ /^[0-9]+-[0-9]+([a-zA-Z0-9_\.]*)_transient$/ ) {
+  my $ssp_rcp  = "SSP[0-9]-[0-9\.]+";
+  if (      $use_case =~ /^[0-9]+-[0-9]+([a-zA-Z0-9_\.-]*)_transient$/ ) {
     my $string = $1;
-    if (      $string =~ /^_($rcp)_*($desc)$/ ) {
+    if (      $string =~ /^_($ssp_rcp)_*($desc)$/ ) {
        # valid name
     } elsif ( $string =~ /^_*($desc)$/ ) {
        # valid name
@@ -4112,13 +5777,15 @@ sub check_use_case_name {
     }
   } elsif ( $use_case =~ /^20thC([a-zA-Z0-9_\.]*)_transient$/ ) {
     my $string = $1;
-    if (      $string =~ /^_($rcp)_*($desc)$/ ) {
+    if (      $string =~ /^_($ssp_rcp)_*($desc)$/ ) {
        # valid name
     } elsif ( $string =~ /^_*($desc)$/ ) {
        # valid name
     } else {
       $log->fatal_error($diestring);
     }
+  } elsif ( $use_case =~ /^([0-9]+|PI)-PD_*($desc)_transient$/   ) {
+     # valid name
   } elsif ( $use_case =~ /^([0-9]+)_*($desc)_control$/   ) {
      # valid name
   } elsif ( $use_case =~ /^($desc)_pd$/   ) {
@@ -4148,7 +5815,7 @@ sub validate_options {
            # create the @expect array by listing the files in $use_case_dir
            # and strip off the ".xml" part of the filename
            @expect = ();
-           my @files = glob("$opts->{'use_case_dir'}/*.xml");
+           my @files = bsd_glob("$opts->{'use_case_dir'}/*.xml");
            foreach my $file (@files) {
                $file =~ m{.*/(.*)\.xml};
                &check_use_case_name( $1 );
@@ -4162,7 +5829,7 @@ sub validate_options {
         } else {
            print "Use cases are:...\n\n";
            my @ucases;
-           foreach my $file( sort( glob($opts->{'use_case_dir'}."/*.xml") ) ) {
+           foreach my $file( sort( bsd_glob($opts->{'use_case_dir'}."/*.xml") ) ) {
               my $use_case;
               if ( $file =~ /\/([^\/]+)\.xml$/ ) {
                  &check_use_case_name( $1 );
@@ -4188,9 +5855,9 @@ sub list_options {
     my ($opts_cmdl, $definition, $defaults) = @_;
 
     # options to list values that are in the defaults files
-    my @opts_list = ( "res", "mask", "sim_year", "rcp" );
+    my @opts_list = ( "res", "mask", "sim_year", "ssp_rcp" );
     my %opts_local;
-    foreach my $var ( "res", "mask", "sim_year", "rcp" ) {
+    foreach my $var ( "res", "mask", "sim_year", "ssp_rcp" ) {
        my $val;
        if (      $opts_cmdl->{$var} eq "list" ) {
          $val = "default";
@@ -4265,27 +5932,11 @@ sub check_megan_spec {
 
     my $megan_spec      = $nl->get_value('megan_specifier');
     my @megan_spec_list = split( /\s*,\s*/, $megan_spec );
-    foreach $megan_spec ( @megan_spec_list ) {
-       if ( $megan_spec =~ /^['"]+[A-Za-z0-9]+\s*\=\s*([\sA-Za-z0-9+_-]+)["']+$/ ) {
-          my $megan_list = $1;
-          my @megan_cmpds = split( /\s*\+\s*/, $megan_list );
-          my $var = "megan_cmpds";
-          my $warn = 0;
-          foreach my $megan_cmpd ( @megan_cmpds ) {
-             if (  ! $definition->is_valid_value( $var, $megan_cmpd, 'noquotes'=>1 ) ) {
-                $log->warning("megan_compound $megan_cmpd NOT found in list" );
-                $warn++;
-             }
-          }
-          if ( $warn > 0 ) {
-             my @valid_values   = $definition->get_valid_values( $var, 'noquotes'=>1 );
-             $log->warning("list of megan compounds includes:\n" .
-                     "@valid_values\n" .
-                     "Does your megan_factors_file include more compounds?\n" .
-                     "If NOT your simulation will fail." );
-          }
-       } else {
-          $log->fatal_error("Bad format for megan_specifier = $megan_spec");
+    foreach my $spec ( @megan_spec_list ) {
+       $megan_spec = remove_leading_and_trailing_quotes($spec);
+       # Do simple validation of the expressions to just check for valid characters
+       if ( $megan_spec !~ /^([\s=A-Za-z0-9_\+\.\*\(\)-]+)$/ ) {
+          $log->warning("Bad format for megan_specifier = $megan_spec");
        }
     }
 }
@@ -4310,7 +5961,21 @@ sub quote_string {
       $str = "\'$str\'";
    }
    return $str;
- }
+}
+
+#-------------------------------------------------------------------------------
+
+sub remove_newlines {
+    # Check for and remove line returns in the string, so that it will validate later
+    my ($nl, $definition, $var) = @_;
+
+    my $value =  $nl->get_value($var);
+    if ( $value =~ /\n/) {
+       $value =~ s/\n//g;
+       my $group = $definition->get_group_name($var);
+       $nl->set_variable_value($group, $var, $value);
+    }
+}
 
 #-------------------------------------------------------------------------------
 
@@ -4418,6 +6083,7 @@ sub version {
 
 sub main {
   my %nl_flags;
+    
   $nl_flags{'cfgdir'} = dirname(abs_path($0));
 
   my %opts = process_commandline(\%nl_flags);
@@ -4429,9 +6095,10 @@ sub main {
   my $cfg = read_configure_definition($cfgdir, \%opts);
 
   my $physv      = config_files::clm_phys_vers->new( $cfg->get('phys') );
-  my $definition = read_namelist_definition($cfgdir, \%opts, \%nl_flags, $physv);
-  my $defaults   = read_namelist_defaults($cfgdir, \%opts, \%nl_flags, $cfg, $physv);
+  my $definition = read_namelist_definition($cfgdir, \%opts, \%nl_flags);
+  my $defaults   = read_namelist_defaults($cfgdir, \%opts, \%nl_flags, $cfg);
 
+  
   # List valid values if asked for
   list_options(\%opts, $definition, $defaults);
 
@@ -4449,12 +6116,12 @@ sub main {
   # Process the user inputs
   process_namelist_user_input(\%opts, \%nl_flags, $definition, $defaults, $nl, $cfg, \%env_xml, $physv );
   # Get any other defaults needed from the namelist defaults file
-  process_namelist_inline_logic(\%opts, \%nl_flags, $definition, $defaults, $nl, $cfg, \%env_xml, $physv);
+  process_namelist_inline_logic(\%opts, \%nl_flags, $definition, $defaults, $nl, \%env_xml, $physv);
 
   # Validate that the entire resultant namelist is valid
   $definition->validate($nl);
-  write_output_files(\%opts, \%nl_flags, $defaults, $nl, $physv);
-  write_output_real_parameter_file(\%opts, \%nl_flags, $definition, $defaults, $nl, $physv);
+  write_output_files(\%opts, \%nl_flags, $defaults, $nl);
+  write_output_real_parameter_file(\%opts, \%nl_flags, $definition, $defaults, $nl);
 
   if ($opts{'inputdata'}) {
     check_input_files($nl, $nl_flags{'inputdata_rootdir'}, $opts{'inputdata'}, $definition);

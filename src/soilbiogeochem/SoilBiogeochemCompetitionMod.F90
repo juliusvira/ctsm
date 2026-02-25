@@ -8,7 +8,7 @@ module SoilBiogeochemCompetitionMod
   use shr_kind_mod                    , only : r8 => shr_kind_r8
   use shr_log_mod                     , only : errMsg => shr_log_errMsg
   use clm_varcon                      , only : dzsoi_decomp
-  use clm_varctl                      , only : use_nitrif_denitrif
+  use clm_varctl                      , only : use_nitrif_denitrif, use_fan
   use abortutils                      , only : endrun
   use decompMod                       , only : bounds_type
   use SoilBiogeochemStateType         , only : soilbiogeochem_state_type
@@ -25,8 +25,8 @@ module SoilBiogeochemCompetitionMod
   use CNVegnitrogenstateType          , only : cnveg_nitrogenstate_type
   use CNVegnitrogenfluxType           , only : cnveg_nitrogenflux_type
   !use SoilBiogeochemCarbonFluxType    , only : soilbiogeochem_carbonflux_type
-  use WaterStateType                  , only : waterstate_type
-  use WaterfluxType                   , only : waterflux_type
+  use WaterStateBulkType                  , only : waterstatebulk_type
+  use WaterFluxBulkType                   , only : waterfluxbulk_type
   use TemperatureType                 , only : temperature_type
   use SoilStateType                   , only : soilstate_type
   use CanopyStateType                 , only : CanopyState_type
@@ -129,7 +129,7 @@ contains
     !
     ! !USES:
     use clm_varcon      , only: secspday
-    use clm_time_manager, only: get_step_size
+    use clm_time_manager, only: get_step_size_real
     use clm_varctl      , only: iulog, cnallocate_carbon_only_set
     use shr_infnan_mod  , only: nan => shr_infnan_nan, assignment(=)
     !
@@ -142,7 +142,7 @@ contains
     !-----------------------------------------------------------------------
 
     ! set time steps
-    dt = real( get_step_size(), r8 )
+    dt = get_step_size_real()
 
     ! set space-and-time parameters from parameter file
     bdnr = params_inst%bdnr * (dt/secspday)
@@ -165,8 +165,9 @@ contains
   end subroutine SoilBiogeochemCompetitionInit
 
   !-----------------------------------------------------------------------
-   subroutine SoilBiogeochemCompetition (bounds, num_soilc, filter_soilc,num_soilp, filter_soilp, waterstate_inst, &
-                                         waterflux_inst, temperature_inst,soilstate_inst,                          &
+   subroutine SoilBiogeochemCompetition (bounds, num_bgc_soilc, filter_bgc_soilc,num_bgc_vegp, filter_bgc_vegp, &
+                                         p_decomp_cn_gain, pmnf_decomp_cascade, waterstatebulk_inst, &
+                                         waterfluxbulk_inst, temperature_inst,soilstate_inst,                          &
                                          cnveg_state_inst,cnveg_carbonstate_inst,                                  &
                                          cnveg_carbonflux_inst,cnveg_nitrogenstate_inst,cnveg_nitrogenflux_inst,   &
                                          soilbiogeochem_carbonflux_inst,                                           &              
@@ -176,20 +177,27 @@ contains
     ! !USES:
     use clm_varctl       , only: cnallocate_carbon_only, iulog
     use clm_varpar       , only: nlevdecomp, ndecomp_cascade_transitions
+    use clm_varpar       , only: i_cop_mic, i_oli_mic
     use clm_varcon       , only: nitrif_n2o_loss_frac
+    use LandunitType     , only: lun
+    use landunit_varcon  , only: istsoil, istcrop
     use CNSharedParamsMod, only: use_fun
     use CNFUNMod         , only: CNFUN
-    use subgridAveMod    , only: p2c_2d
+    use subgridAveMod    , only: p2c
     use perf_mod         , only : t_startf, t_stopf
+    use SoilBiogeochemDecompCascadeConType , only : decomp_cascade_con,  mimics_decomp, decomp_method
+    use Fan3Mod          , only: eval_rain_pulse
     !
     ! !ARGUMENTS:
     type(bounds_type)                       , intent(in)    :: bounds
-    integer                                 , intent(in)    :: num_soilc        ! number of soil columns in filter
-    integer                                 , intent(in)    :: filter_soilc(:)  ! filter for soil columns
-    integer                                 , intent(in)    :: num_soilp        ! number of soil patches in filter
-    integer                                 , intent(in)    :: filter_soilp(:)  ! filter for soil patches
-    type(waterstate_type)                   , intent(in)    :: waterstate_inst
-    type(waterflux_type)                    , intent(in)    :: waterflux_inst
+    integer                                 , intent(in)    :: num_bgc_soilc        ! number of soil columns in filter
+    integer                                 , intent(in)    :: filter_bgc_soilc(:)  ! filter for soil columns
+    integer                                 , intent(in)    :: num_bgc_vegp        ! number of veg patches in filter
+    integer                                 , intent(in)    :: filter_bgc_vegp(:)  ! filter for veg patches
+    real(r8)                                , intent(in)    :: pmnf_decomp_cascade(bounds%begc:,1:,1:)  ! potential mineral N flux from one pool to another (gN/m3/s)
+    real(r8)                                , intent(in)    :: p_decomp_cn_gain(bounds%begc:,1:,1:)  ! C:N ratio of the flux gained by the receiver pool
+    type(waterstatebulk_type)                   , intent(in)    :: waterstatebulk_inst
+    type(waterfluxbulk_type)                    , intent(in)    :: waterfluxbulk_inst
     type(temperature_type)                  , intent(in)    :: temperature_inst
     type(soilstate_type)                    , intent(in)    :: soilstate_inst
     type(cnveg_state_type)                  , intent(inout) :: cnveg_state_inst
@@ -205,9 +213,11 @@ contains
 !
     !
     ! !LOCAL VARIABLES:
-    integer  :: c,p,l,pi,j                                            ! indices
+    integer  :: c,p,l,pi,j,k                                          ! indices
     integer  :: fc                                                    ! filter column index
     logical :: local_use_fun                                          ! local version of use_fun
+    real(r8) :: amnf_immob_vr                                         ! actual mineral N flux from immobilization (gN/m3/s)
+    real(r8) :: n_deficit_vr                                          ! microbial N deficit, vertically resolved (gN/m3/s)
     real(r8) :: compet_plant_no3                                      ! (unitless) relative compettiveness of plants for NO3
     real(r8) :: compet_plant_nh4                                      ! (unitless) relative compettiveness of plants for NH4
     real(r8) :: compet_decomp_no3                                     ! (unitless) relative competitiveness of immobilizers for NO3
@@ -247,6 +257,9 @@ contains
          smin_nh4_vr                  => soilbiogeochem_nitrogenstate_inst%smin_nh4_vr_col             , & ! Input:  [real(r8) (:,:) ]  (gN/m3) soil mineral NH4              
          smin_no3_vr                  => soilbiogeochem_nitrogenstate_inst%smin_no3_vr_col             , & ! Input:  [real(r8) (:,:) ]  (gN/m3) soil mineral NO3              
 
+         c_overflow_vr                => soilbiogeochem_carbonflux_inst%c_overflow_vr                  , & ! Output: [real(r8) (:,:,:)] (gC/m3/s) vertically-resolved C rejected by microbes that cannot process it
+         cascade_receiver_pool        => decomp_cascade_con%cascade_receiver_pool                      , & ! Input:  [integer (:)     ]  which pool is C added to for a given decomposition step
+
          pot_f_nit_vr                 => soilbiogeochem_nitrogenflux_inst%pot_f_nit_vr_col             , & ! Input:  [real(r8) (:,:) ]  (gN/m3/s) potential soil nitrification flux
          pot_f_denit_vr               => soilbiogeochem_nitrogenflux_inst%pot_f_denit_vr_col           , & ! Input:  [real(r8) (:,:) ]  (gN/m3/s) potential soil denitrification flux
          f_nit_vr                     => soilbiogeochem_nitrogenflux_inst%f_nit_vr_col                 , & ! Output: [real(r8) (:,:) ]  (gN/m3/s) soil nitrification flux     
@@ -262,6 +275,17 @@ contains
          n2_n2o_ratio_denit_vr        => soilbiogeochem_nitrogenflux_inst%n2_n2o_ratio_denit_vr_col    , & ! Output: [real(r8) (:,:) ]  ratio of N2 to N2O production by denitrification [gN/gN]
          f_n2o_denit_vr               => soilbiogeochem_nitrogenflux_inst%f_n2o_denit_vr_col           , & ! Output: [real(r8) (:,:) ]  flux of N2O from denitrification [gN/m3/s]
          f_n2o_nit_vr                 => soilbiogeochem_nitrogenflux_inst%f_n2o_nit_vr_col             , & ! Output: [real(r8) (:,:) ]  flux of N2O from nitrification [gN/m3/s]
+         f_nox_denit_vr               => soilbiogeochem_nitrogenflux_inst%f_nox_denit_vr_col           , & ! Output: [real(r8) (:,:) ]  flux of NOx from denitrification [gN/m3/s]
+         f_nox_nit_vr                 => soilbiogeochem_nitrogenflux_inst%f_nox_nit_vr_col             , & ! Output: [real(r8) (:,:) ]  flux of NOx from nitrification [gN/m3/s]
+         f_n2_denit_vr                => soilbiogeochem_nitrogenflux_inst%f_n2_denit_vr_col            , & ! Output: [real(r8] (:,:) ]  flux of N2 from denintrification [gN/m3/s]        
+         f_canopy_to_soil_vr          => soilbiogeochem_nitrogenflux_inst%f_canopy_to_soil_vr_col      , & ! Output: [real(r8) (:,:) ]  NOx reduced by canopy, back to soil NH4+ [gN/m3/s]
+         ratio_nox_n2o                => soilbiogeochem_nitrogenflux_inst%ratio_nox_n2o_col            , & ! Input/Output:  [real(r8) (:,:) ]
+         nitrif_lost_as_n2o           => soilbiogeochem_nitrogenflux_inst%nitrif_lost_as_n2o_col       , & ! Input:  [real(r8) (:,:) ]  fraction of nitrification flux lost as n2o, unitless 
+         CR                           => soilbiogeochem_nitrogenstate_inst%CR_col                      , & ! Input:  [real(r8) (:)   ]  canopy reduction coefficience, unitless    
+         nox_rp_vr                    => soilbiogeochem_nitrogenstate_inst%nox_rp_vr_col               , & ! Output: [real(r8) (:,:) ]  rain pulse factor for NOx nitrification flux [unitless]
+         ldry_vr                      => soilbiogeochem_nitrogenstate_inst%ldry_vr_col                 , & ! In/Output: [real(r8) (:,:) ]   dry period counter for rain pulse in NOx nitrification flux [hours]
+         h2osoi_vol_old               => waterstatebulk_inst%h2osoi_vol_old_col                        , & ! Input:  [real(r8) (:,:)  ]  volumetric soil water previous time step [m3/m3]  (nlevgrnd)
+         h2osoi_vol                   => waterstatebulk_inst%h2osoi_vol_col                            , & ! Input:  [real(r8) (:,:) ]  volumetric soil water [m3/m3]
          supplement_to_sminn_vr       => soilbiogeochem_nitrogenflux_inst%supplement_to_sminn_vr_col   , & ! Output: [real(r8) (:,:) ]                                        
          sminn_to_plant_vr            => soilbiogeochem_nitrogenflux_inst%sminn_to_plant_vr_col        , & ! Output: [real(r8) (:,:) ]                                        
          potential_immob_vr           => soilbiogeochem_nitrogenflux_inst%potential_immob_vr_col       , & ! Input:  [real(r8) (:,:) ]                                        
@@ -274,7 +298,7 @@ contains
       ! calcualte nitrogen uptake profile
       ! nuptake_prof(:,:) = nan
       ! call SoilBiogelchemNitrogenUptakeProfile(bounds, &
-      !     nlevdecomp, num_soilc, filter_soilc, &
+      !     nlevdecomp, num_bgc_soilc, filter_bgc_soilc, &
       !     sminn_vr, dzsoi_decomp, nfixation_prof, nuptake_prof)
 
       ! column loops to resolve plant/heterotroph competition for mineral N
@@ -283,24 +307,24 @@ contains
 
       local_use_fun = use_fun
 
-      if (.not. use_nitrif_denitrif) then
+      if_nitrif: if (.not. use_nitrif_denitrif) then
 
          ! init sminn_tot
-         do fc=1,num_soilc
-            c = filter_soilc(fc)
+         do fc=1,num_bgc_soilc
+            c = filter_bgc_soilc(fc)
             sminn_tot(c) = 0.
          end do
 
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                sminn_tot(c) = sminn_tot(c) + sminn_vr(c,j) * dzsoi_decomp(j)
             end do
          end do
 
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)      
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)      
                if (sminn_tot(c)  >  0.) then
                   nuptake_prof(c,j) = sminn_vr(c,j) / sminn_tot(c)
                else
@@ -310,15 +334,15 @@ contains
          end do
 
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)      
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)      
                sum_ndemand_vr(c,j) = plant_ndemand(c) * nuptake_prof(c,j) + potential_immob_vr(c,j)
             end do
          end do
 
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)      
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)      
                l = col%landunit(c)
                if (sum_ndemand_vr(c,j)*dt < sminn_vr(c,j)) then
 
@@ -366,12 +390,12 @@ contains
 
          if ( local_use_fun ) then
             call t_startf( 'CNFUN' )
-            call CNFUN(bounds,num_soilc,filter_soilc,num_soilp,filter_soilp,waterstate_inst                 ,&
-                      waterflux_inst,temperature_inst,soilstate_inst,cnveg_state_inst,cnveg_carbonstate_inst,&
+            call CNFUN(bounds,num_bgc_soilc,filter_bgc_soilc,num_bgc_vegp,filter_bgc_vegp,waterstatebulk_inst, &
+                      waterfluxbulk_inst,temperature_inst,soilstate_inst,cnveg_state_inst,cnveg_carbonstate_inst,&
                       cnveg_carbonflux_inst,cnveg_nitrogenstate_inst,cnveg_nitrogenflux_inst                ,&
                       soilbiogeochem_nitrogenflux_inst,soilbiogeochem_carbonflux_inst,canopystate_inst,      &
                       soilbiogeochem_nitrogenstate_inst)
-            call p2c_2d(bounds, nlevdecomp, &
+            call p2c(bounds, nlevdecomp, &
                       cnveg_nitrogenflux_inst%sminn_to_plant_fun_vr_patch(bounds%begp:bounds%endp,1:nlevdecomp),&
                       soilbiogeochem_nitrogenflux_inst%sminn_to_plant_fun_vr_col(bounds%begc:bounds%endc,1:nlevdecomp), &
                       'unity')
@@ -380,8 +404,8 @@ contains
 
          ! sum up N fluxes to plant
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)    
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)    
                sminn_to_plant(c) = sminn_to_plant(c) + sminn_to_plant_vr(c,j) * dzsoi_decomp(j)
                if ( local_use_fun ) then
                   if (sminn_to_plant_fun_vr(c,j).gt.sminn_to_plant_vr(c,j)) then
@@ -392,19 +416,19 @@ contains
          end do
 
          ! give plants a second pass to see if there is any mineral N left over with which to satisfy residual N demand.
-         do fc=1,num_soilc
-            c = filter_soilc(fc)    
+         do fc=1,num_bgc_soilc
+            c = filter_bgc_soilc(fc)    
             residual_sminn(c) = 0._r8
          end do
 
          ! sum up total N left over after initial plant and immobilization fluxes
-         do fc=1,num_soilc
-            c = filter_soilc(fc)    
+         do fc=1,num_bgc_soilc
+            c = filter_bgc_soilc(fc)    
             residual_plant_ndemand(c) = plant_ndemand(c) - sminn_to_plant(c)
          end do
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)    
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)    
                if (residual_plant_ndemand(c)  >  0._r8 ) then
                   if (nlimit(c,j) .eq. 0) then
                      residual_sminn_vr(c,j) = max(sminn_vr(c,j) - (actual_immob_vr(c,j) + sminn_to_plant_vr(c,j) ) * dt, 0._r8)
@@ -418,8 +442,8 @@ contains
 
          ! distribute residual N to plants
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)    
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)    
                if ( residual_plant_ndemand(c)  >  0._r8 .and. residual_sminn(c)  >  0._r8 .and. nlimit(c,j) .eq. 0) then
                   sminn_to_plant_vr(c,j) = sminn_to_plant_vr(c,j) + residual_sminn_vr(c,j) * &
                        min(( residual_plant_ndemand(c) *  dt ) / residual_sminn(c), 1._r8) / dt
@@ -428,13 +452,13 @@ contains
          end do
 
          ! re-sum up N fluxes to plant
-         do fc=1,num_soilc
-            c = filter_soilc(fc)    
+         do fc=1,num_bgc_soilc
+            c = filter_bgc_soilc(fc)    
             sminn_to_plant(c) = 0._r8
          end do
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)    
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)    
                sminn_to_plant(c) = sminn_to_plant(c) + sminn_to_plant_vr(c,j) * dzsoi_decomp(j)
                if ( .not. local_use_fun ) then
                   sum_ndemand_vr(c,j) = potential_immob_vr(c,j) + sminn_to_plant_vr(c,j)
@@ -449,8 +473,8 @@ contains
          ! be lost to denitrification, in addition to the constant
          ! proportion lost in the decomposition pathways
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)    
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)    
                if ( .not. local_use_fun ) then
                   if ((sminn_to_plant_vr(c,j) + actual_immob_vr(c,j))*dt < sminn_vr(c,j)) then
                      sminn_to_denit_excess_vr(c,j) = max(bdnr*((sminn_vr(c,j)/dt) - sum_ndemand_vr(c,j)),0._r8)
@@ -469,15 +493,15 @@ contains
 
          ! sum up N fluxes to immobilization
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)    
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)    
                actual_immob(c) = actual_immob(c) + actual_immob_vr(c,j) * dzsoi_decomp(j)
                potential_immob(c) = potential_immob(c) + potential_immob_vr(c,j) * dzsoi_decomp(j)
             end do
          end do
 
-         do fc=1,num_soilc
-            c = filter_soilc(fc)    
+         do fc=1,num_bgc_soilc
+            c = filter_bgc_soilc(fc)    
             ! calculate the fraction of potential growth that can be
             ! acheived with the N available to plants      
             if (plant_ndemand(c) > 0.0_r8) then
@@ -510,23 +534,23 @@ contains
          compet_nit        = params_inst%compet_nit
 
          ! init total mineral N pools
-         do fc=1,num_soilc
-            c = filter_soilc(fc)
+         do fc=1,num_bgc_soilc
+            c = filter_bgc_soilc(fc)
             sminn_tot(c) = 0.
          end do
 
          ! sum up total mineral N pools
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                sminn_tot(c) = sminn_tot(c) + (smin_no3_vr(c,j) + smin_nh4_vr(c,j)) * dzsoi_decomp(j)
             end do
          end do
 
          ! define N uptake profile for initial vertical distribution of plant N uptake, assuming plant seeks N from where it is most abundant
          do j = 1, nlevdecomp
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                if (sminn_tot(c)  >  0.) then
                   nuptake_prof(c,j) = sminn_vr(c,j) / sminn_tot(c)
                else
@@ -535,10 +559,15 @@ contains
             end do
          end do
 
+         ! estimate the rain enhancement on the NOx emission
+         if (use_fan) then
+            call eval_rain_pulse(bounds, filter_bgc_soilc, num_bgc_soilc, h2osoi_vol, h2osoi_vol_old, ldry_vr, nox_rp_vr)
+         end if
+
          ! main column/vertical loop
          do j = 1, nlevdecomp  
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                l = col%landunit(c)
 
                !  first compete for nh4
@@ -554,13 +583,14 @@ contains
                   fpi_nh4_vr(c,j) = 1.0_r8
                   actual_immob_nh4_vr(c,j) = potential_immob_vr(c,j)
                   !RF added new term. 
+
+                  f_nit_vr(c,j) = pot_f_nit_vr(c,j)
+                  
                   if ( .not. local_use_fun ) then
                      smin_nh4_to_plant_vr(c,j) = plant_ndemand(c) * nuptake_prof(c,j)
                   else
-                     smin_nh4_to_plant_vr(c,j) = smin_nh4_vr(c,j)/dt - actual_immob_nh4_vr(c,j)
-                  
+                     smin_nh4_to_plant_vr(c,j) = smin_nh4_vr(c,j)/dt - actual_immob_nh4_vr(c,j) - f_nit_vr(c,j)
                   end if
-                  f_nit_vr(c,j) = pot_f_nit_vr(c,j)
 
                else
 
@@ -572,6 +602,9 @@ contains
                   ! RF microbes compete based on the hypothesised plant demand. 
                      actual_immob_nh4_vr(c,j) = min((smin_nh4_vr(c,j)/dt)*(potential_immob_vr(c,j)* &
                           compet_decomp_nh4 / sum_nh4_demand_scaled(c,j)), potential_immob_vr(c,j))
+
+                     f_nit_vr(c,j) =  min((smin_nh4_vr(c,j)/dt)*(pot_f_nit_vr(c,j)*compet_nit / &
+                          sum_nh4_demand_scaled(c,j)), pot_f_nit_vr(c,j))
                                                  
                      if ( .not. local_use_fun ) then
                          smin_nh4_to_plant_vr(c,j) = min((smin_nh4_vr(c,j)/dt)*(plant_ndemand(c)* &
@@ -579,11 +612,9 @@ contains
                           
                      else
                         ! RF added new term. send rest of N to plant - which decides whether it should pay or not? 
-                        smin_nh4_to_plant_vr(c,j) = smin_nh4_vr(c,j)/dt - actual_immob_nh4_vr(c,j)
+                        smin_nh4_to_plant_vr(c,j) = smin_nh4_vr(c,j)/dt - actual_immob_nh4_vr(c,j) - f_nit_vr(c,j)
                      end if
                     
-                     f_nit_vr(c,j) =  min((smin_nh4_vr(c,j)/dt)*(pot_f_nit_vr(c,j)*compet_nit / &
-                          sum_nh4_demand_scaled(c,j)), pot_f_nit_vr(c,j))
                   else
                      actual_immob_nh4_vr(c,j) = 0.0_r8
                      smin_nh4_to_plant_vr(c,j) = 0.0_r8
@@ -598,7 +629,13 @@ contains
 
                end if
           
-              
+               if (decomp_method == mimics_decomp) then
+                  ! turn off fpi for MIMICS and only lets plants
+                  ! take up available mineral nitrogen.
+                  ! TODO slevis: -ve or tiny sminn_vr could cause problems
+                  fpi_nh4_vr(c,j) = 1.0_r8
+                  actual_immob_nh4_vr(c,j) = potential_immob_vr(c,j)
+               end if
               
                if(.not.local_use_fun)then
                    sum_no3_demand(c,j) = (plant_ndemand(c)*nuptake_prof(c,j)-smin_nh4_to_plant_vr(c,j)) + &
@@ -612,8 +649,6 @@ contains
                    sum_no3_demand_scaled(c,j) = (plant_ndemand(c)*nuptake_prof(c,j))*compet_plant_no3 + &
                   (potential_immob_vr(c,j)-actual_immob_nh4_vr(c,j))*compet_decomp_no3 + pot_f_denit_vr(c,j)*compet_denit
                endif
-                  
-          
 
                if (sum_no3_demand(c,j)*dt < smin_no3_vr(c,j)) then
 
@@ -622,6 +657,9 @@ contains
                   nlimit_no3(c,j) = 0
                   fpi_no3_vr(c,j) = 1.0_r8 -  fpi_nh4_vr(c,j)
                   actual_immob_no3_vr(c,j) = (potential_immob_vr(c,j)-actual_immob_nh4_vr(c,j))
+
+                  f_denit_vr(c,j) = pot_f_denit_vr(c,j)
+
                   if(.not.local_use_fun)then
                      smin_no3_to_plant_vr(c,j) = (plant_ndemand(c)*nuptake_prof(c,j)-smin_nh4_to_plant_vr(c,j))
                   else
@@ -631,13 +669,10 @@ contains
                      smin_no3_to_plant_vr(c,j) = plant_ndemand(c)*nuptake_prof(c,j)
                      ! RF added new term. send rest of N to plant - which decides whether it should pay or not? 
                      if ( local_use_fun ) then
-                        smin_no3_to_plant_vr(c,j) = smin_no3_vr(c,j)/dt - actual_immob_no3_vr(c,j)
+                        smin_no3_to_plant_vr(c,j) = smin_no3_vr(c,j)/dt - actual_immob_no3_vr(c,j) - f_denit_vr(c,j)
                      end if
                   endif
-                  
 
-                  f_denit_vr(c,j) = pot_f_denit_vr(c,j)
-                
                else 
 
                   ! NO3 availability can not satisfy the sum of immobilization, denitrification, and
@@ -661,15 +696,16 @@ contains
                         actual_immob_no3_vr(c,j) = min((smin_no3_vr(c,j)/dt)*((potential_immob_vr(c,j)- &
                         actual_immob_nh4_vr(c,j))*compet_decomp_no3 / sum_no3_demand_scaled(c,j)), &
                                   potential_immob_vr(c,j)-actual_immob_nh4_vr(c,j))
+
+                        f_denit_vr(c,j) = min((smin_no3_vr(c,j)/dt)*(pot_f_denit_vr(c,j)*compet_denit / &
+                        sum_no3_demand_scaled(c,j)), pot_f_denit_vr(c,j))
         
                         smin_no3_to_plant_vr(c,j) = (smin_no3_vr(c,j)/dt)*((plant_ndemand(c)* &
                                   nuptake_prof(c,j)-smin_nh4_to_plant_vr(c,j))*compet_plant_no3 / sum_no3_demand_scaled(c,j))
                                   
                         ! RF added new term. send rest of N to plant - which decides whether it should pay or not? 
-                        smin_no3_to_plant_vr(c,j) = (smin_no3_vr(c,j) / dt) - actual_immob_no3_vr(c,j)
+                        smin_no3_to_plant_vr(c,j) = (smin_no3_vr(c,j) / dt) - actual_immob_no3_vr(c,j) - f_denit_vr(c,j)
                         
-                        f_denit_vr(c,j) = min((smin_no3_vr(c,j)/dt)*(pot_f_denit_vr(c,j)*compet_denit / &
-                        sum_no3_demand_scaled(c,j)), pot_f_denit_vr(c,j))
   
                      end if ! use_fun
 
@@ -690,14 +726,41 @@ contains
                   end if
 
                end if
-
                
-                    
+               if (decomp_method == mimics_decomp) then
+                  ! turn off fpi for MIMICS and only lets plants
+                  ! take up available mineral nitrogen.
+                  ! TODO slevis: -ve or tiny sminn_vr could cause problems
+                  fpi_no3_vr(c,j) = 1.0_r8 - fpi_nh4_vr(c,j)  ! => 0
+                  actual_immob_no3_vr(c,j) = potential_immob_vr(c,j) - &
+                                             actual_immob_nh4_vr(c,j)  ! => 0
+               end if
 
                ! n2o emissions: n2o from nitr is const fraction, n2o from denitr is calculated in nitrif_denitrif
-               f_n2o_nit_vr(c,j) = f_nit_vr(c,j) * nitrif_n2o_loss_frac
+               f_n2o_nit_vr(c,j) = f_nit_vr(c,j) * nitrif_lost_as_n2o(c,j) 
                f_n2o_denit_vr(c,j) = f_denit_vr(c,j) / (1._r8 + n2_n2o_ratio_denit_vr(c,j))
+               f_n2_denit_vr(c, j) = n2_n2o_ratio_denit_vr(c,j) * f_n2o_denit_vr(c,j) 
+               
+               ! add rain pulse to the NOx
+               if (use_fan) then
+                   ratio_nox_n2o(c,j) = nox_rp_vr(c,j) * ratio_nox_n2o(c,j)
+               end if
 
+               ! nox emissions after canopy capture
+               if (use_fan) then
+                  f_nox_nit_vr(c,j) = ratio_nox_n2o(c,j) * f_n2o_nit_vr(c,j) * CR(c)
+                  f_nox_denit_vr(c,j) = 0.0_r8 * f_n2o_denit_vr(c,j) * CR(c)
+                  f_canopy_to_soil_vr(c,j) = f_n2o_nit_vr(c,j) * ratio_nox_n2o(c,j) * (1 - CR(c)) 
+               else
+                  f_nox_nit_vr(c,j) = ratio_nox_n2o(c,j) * f_n2o_nit_vr(c,j) 
+                  f_nox_denit_vr(c,j) = 0.0_r8 * f_n2o_denit_vr(c,j)
+                  f_canopy_to_soil_vr(c,j) = 0.0_r8 
+               end if 
+
+               if ( (f_nox_nit_vr(c,j) + f_n2o_nit_vr(c,j) + f_canopy_to_soil_vr(c,j)) > f_nit_vr(c,j) ) then
+                 f_nox_nit_vr(c,j) =  (f_nit_vr(c,j) - f_n2o_nit_vr(c,j))* CR(c)
+                 f_canopy_to_soil_vr(c,j) =  (f_nit_vr(c,j) - f_n2o_nit_vr(c,j))* (1-CR(c))
+               end if
 
                ! this code block controls the addition of N to sminn pool
                ! to eliminate any N limitation, when Carbon_Only is set.  This lets the
@@ -731,19 +794,19 @@ contains
 
          if ( local_use_fun ) then
             call t_startf( 'CNFUN' )
-            call CNFUN(bounds,num_soilc,filter_soilc,num_soilp,filter_soilp,waterstate_inst                 ,&
-                      waterflux_inst,temperature_inst,soilstate_inst,cnveg_state_inst,cnveg_carbonstate_inst,&
+            call CNFUN(bounds,num_bgc_soilc,filter_bgc_soilc,num_bgc_vegp,filter_bgc_vegp,waterstatebulk_inst,&
+                      waterfluxbulk_inst,temperature_inst,soilstate_inst,cnveg_state_inst,cnveg_carbonstate_inst,&
                       cnveg_carbonflux_inst,cnveg_nitrogenstate_inst,cnveg_nitrogenflux_inst                ,&
                       soilbiogeochem_nitrogenflux_inst,soilbiogeochem_carbonflux_inst,canopystate_inst,      &
                       soilbiogeochem_nitrogenstate_inst)
                       
             ! sminn_to_plant_fun is output of actual N uptake from FUN
-            call p2c_2d(bounds,nlevdecomp, &
+            call p2c(bounds,nlevdecomp, &
                        cnveg_nitrogenflux_inst%sminn_to_plant_fun_no3_vr_patch(bounds%begp:bounds%endp,1:nlevdecomp),&
                        soilbiogeochem_nitrogenflux_inst%sminn_to_plant_fun_no3_vr_col(bounds%begc:bounds%endc,1:nlevdecomp),&
                        'unity')
 
-            call p2c_2d(bounds,nlevdecomp, &
+            call p2c(bounds,nlevdecomp, &
                        cnveg_nitrogenflux_inst%sminn_to_plant_fun_nh4_vr_patch(bounds%begp:bounds%endp,1:nlevdecomp),&
                        soilbiogeochem_nitrogenflux_inst%sminn_to_plant_fun_nh4_vr_col(bounds%begc:bounds%endc,1:nlevdecomp),&
                        'unity')
@@ -753,20 +816,20 @@ contains
 
 
          if(.not.local_use_fun)then
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                ! sum up N fluxes to plant after initial competition
                sminn_to_plant(c) = 0._r8
             end do
             do j = 1, nlevdecomp  
-               do fc=1,num_soilc
-                  c = filter_soilc(fc)
+               do fc=1,num_bgc_soilc
+                  c = filter_bgc_soilc(fc)
                   sminn_to_plant(c) = sminn_to_plant(c) + sminn_to_plant_vr(c,j) * dzsoi_decomp(j)
                end do
             end do
          else
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                ! sum up N fluxes to plant after initial competition
                sminn_to_plant(c) = 0._r8 !this isn't use in fun. 
                do j = 1, nlevdecomp
@@ -775,10 +838,7 @@ contains
                                  sminn_to_plant_fun_no3_vr(c,j),smin_no3_to_plant_vr(c,j)
                       call endrun("too much NO3 uptake predicted by FUN")
                   end if
-!KO                  if ((sminn_to_plant_fun_nh4_vr(c,j)-smin_nh4_to_plant_vr(c,j)).gt.0.0000000000001_r8) then
-!KO
                   if ((sminn_to_plant_fun_nh4_vr(c,j)-smin_nh4_to_plant_vr(c,j)).gt.0.0000001_r8) then
-!KO
                       write(iulog,*) 'problem with limitations on nh4 uptake', &
                                   sminn_to_plant_fun_nh4_vr(c,j),smin_nh4_to_plant_vr(c,j)
                       call endrun("too much NH4 uptake predicted by FUN")
@@ -788,17 +848,49 @@ contains
 
          end if
 
+         if (decomp_method == mimics_decomp) then
+            do j = 1, nlevdecomp
+               do fc=1,num_bgc_soilc
+                  c = filter_bgc_soilc(fc)
+
+                  do k = 1, ndecomp_cascade_transitions
+                     if (cascade_receiver_pool(k) == i_cop_mic .or. &
+                         cascade_receiver_pool(k) == i_oli_mic) then
+                        sum_ndemand_vr(c,j) = sum_no3_demand_scaled(c,j) + &
+                                              sum_nh4_demand_scaled(c,j)
+                        if (pmnf_decomp_cascade(c,j,k) > 0.0_r8 .and. &
+                            sum_ndemand_vr(c,j) > 0.0_r8) then
+                           amnf_immob_vr = (sminn_vr(c,j) / dt) * &
+                                           (pmnf_decomp_cascade(c,j,k) / &
+                                            sum_ndemand_vr(c,j))
+                           n_deficit_vr = pmnf_decomp_cascade(c,j,k) - &
+                                          amnf_immob_vr
+                           c_overflow_vr(c,j,k) = &
+                              n_deficit_vr * p_decomp_cn_gain(c,j,cascade_receiver_pool(k))
+                        else  ! not pmnf and sum_ndemand > 0
+                           c_overflow_vr(c,j,k) = 0.0_r8
+                        end if
+                     else  ! not microbes receiving
+                        c_overflow_vr(c,j,k) = 0.0_r8
+                     end if
+                  end do
+               end do
+            end do
+         else  ! not mimics_decomp
+            c_overflow_vr(:,:,:) = 0.0_r8
+         end if
+
          if(.not.local_use_fun)then
             ! give plants a second pass to see if there is any mineral N left over with which to satisfy residual N demand.
             ! first take frm nh4 pool; then take from no3 pool
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                residual_plant_ndemand(c) = plant_ndemand(c) - sminn_to_plant(c)
                residual_smin_nh4(c) = 0._r8
             end do
             do j = 1, nlevdecomp  
-               do fc=1,num_soilc
-                  c = filter_soilc(fc)
+               do fc=1,num_bgc_soilc
+                  c = filter_bgc_soilc(fc)
                   if (residual_plant_ndemand(c)  >  0._r8 ) then
                      if (nlimit_nh4(c,j) .eq. 0) then
                         residual_smin_nh4_vr(c,j) = max(smin_nh4_vr(c,j) - (actual_immob_nh4_vr(c,j) + &
@@ -818,13 +910,13 @@ contains
             end do
 
             ! re-sum up N fluxes to plant after second pass for nh4
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                sminn_to_plant(c) = 0._r8
             end do
             do j = 1, nlevdecomp
-               do fc=1,num_soilc
-                  c = filter_soilc(fc)
+               do fc=1,num_bgc_soilc
+                  c = filter_bgc_soilc(fc)
                   sminn_to_plant_vr(c,j) = smin_nh4_to_plant_vr(c,j) + smin_no3_to_plant_vr(c,j)
                   sminn_to_plant(c) = sminn_to_plant(c) + (sminn_to_plant_vr(c,j)) * dzsoi_decomp(j)
                end do
@@ -832,15 +924,15 @@ contains
 
             !
             ! and now do second pass for no3
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                residual_plant_ndemand(c) = plant_ndemand(c) - sminn_to_plant(c)
                residual_smin_no3(c) = 0._r8
             end do
 
             do j = 1, nlevdecomp
-               do fc=1,num_soilc
-                  c = filter_soilc(fc)
+               do fc=1,num_bgc_soilc
+                  c = filter_bgc_soilc(fc)
                   if (residual_plant_ndemand(c) > 0._r8 ) then
                      if (nlimit_no3(c,j) .eq. 0) then
                        residual_smin_no3_vr(c,j) = max(smin_no3_vr(c,j) - (actual_immob_no3_vr(c,j) + &
@@ -859,13 +951,13 @@ contains
             end do
 
             ! re-sum up N fluxes to plant after second passes of both no3 and nh4
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                sminn_to_plant(c) = 0._r8
             end do
             do j = 1, nlevdecomp
-               do fc=1,num_soilc
-                  c = filter_soilc(fc)
+               do fc=1,num_bgc_soilc
+                  c = filter_bgc_soilc(fc)
                   sminn_to_plant_vr(c,j) = smin_nh4_to_plant_vr(c,j) + smin_no3_to_plant_vr(c,j)
                   sminn_to_plant(c) = sminn_to_plant(c) + (sminn_to_plant_vr(c,j)) * dzsoi_decomp(j)
                end do
@@ -873,13 +965,13 @@ contains
    
          else !use_fun
          !calculate maximum N available to plants. 
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                sminn_to_plant(c) = 0._r8
             end do
             do j = 1, nlevdecomp
-               do fc=1,num_soilc
-                  c = filter_soilc(fc)
+               do fc=1,num_bgc_soilc
+                  c = filter_bgc_soilc(fc)
                   sminn_to_plant_vr(c,j) = smin_nh4_to_plant_vr(c,j) + smin_no3_to_plant_vr(c,j)
                   sminn_to_plant(c) = sminn_to_plant(c) + (sminn_to_plant_vr(c,j)) * dzsoi_decomp(j)
                end do
@@ -888,8 +980,8 @@ contains
 
              ! add up fun fluxes from SMINN to plant. 
              do j = 1, nlevdecomp
-                do fc=1,num_soilc
-                   c = filter_soilc(fc)
+                do fc=1,num_bgc_soilc
+                   c = filter_bgc_soilc(fc)
                    sminn_to_plant_new(c)  = sminn_to_plant_new(c) + &
                              (sminn_to_plant_fun_no3_vr(c,j) + sminn_to_plant_fun_nh4_vr(c,j)) * dzsoi_decomp(j)
                       
@@ -899,14 +991,14 @@ contains
                               
          end if !use_f
          ! sum up N fluxes to immobilization
-         do fc=1,num_soilc
-            c = filter_soilc(fc)
+         do fc=1,num_bgc_soilc
+            c = filter_bgc_soilc(fc)
             actual_immob(c) = 0._r8
             potential_immob(c) = 0._r8
          end do
          do j = 1, nlevdecomp  
-            do fc=1,num_soilc
-               c = filter_soilc(fc)
+            do fc=1,num_bgc_soilc
+               c = filter_bgc_soilc(fc)
                actual_immob(c) = actual_immob(c) + actual_immob_vr(c,j) * dzsoi_decomp(j)
                potential_immob(c) = potential_immob(c) + potential_immob_vr(c,j) * dzsoi_decomp(j)
             end do
@@ -915,8 +1007,8 @@ contains
         
      
        
-         do fc=1,num_soilc
-            c = filter_soilc(fc)   
+         do fc=1,num_bgc_soilc
+            c = filter_bgc_soilc(fc)   
             ! calculate the fraction of potential growth that can be
             ! acheived with the N available to plants
             ! calculate the fraction of immobilization realized (for diagnostic purposes)
@@ -936,7 +1028,7 @@ contains
             end if
          end do ! end of column loops
 
-      end if  !end of if_not_use_nitrif_denitrif
+      end if if_nitrif  !end of if_not_use_nitrif_denitrif
 
     end associate
 

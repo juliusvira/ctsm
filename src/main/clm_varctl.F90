@@ -5,7 +5,7 @@ module clm_varctl
   ! Module containing run control variables
   !
   ! !USES:
-  use shr_kind_mod, only: r8 => shr_kind_r8, SHR_KIND_CL
+  use shr_kind_mod, only: r8 => shr_kind_r8, SHR_KIND_CX
   use shr_sys_mod , only: shr_sys_abort ! cannot use endrun here due to circular dependency
   !
   ! !PUBLIC MEMBER FUNCTIONS:
@@ -21,7 +21,7 @@ module clm_varctl
   !
   integer , parameter, public ::  iundef = -9999999
   real(r8), parameter, public ::  rundef = -9999999._r8
-  integer , parameter, public ::  fname_len = SHR_KIND_CL   ! max length of file names in this module
+  integer , parameter, public ::  fname_len = SHR_KIND_CX   ! max length of file names in this module
   !----------------------------------------------------------
   !
   ! Run control variables
@@ -35,7 +35,6 @@ module clm_varctl
   ! Type of run
   integer, public :: nsrest                = iundef                         
   logical, public :: is_cold_start         = .false.
-  logical, public :: is_interpolated_start = .false. ! True if we're starting from initial conditions that have been run through init_interp
 
   ! Startup from initial conditions
   integer, public, parameter :: nsrStartup  = 0                          
@@ -50,8 +49,29 @@ module clm_varctl
   ! by default this is not allowed
   logical, public :: brnch_retain_casename = .false.                     
 
-  !true => no valid land points -- do NOT run
-  logical, public :: noland = .false.                                    
+  ! true => run tests of ncdio_pio
+  logical, public :: for_testing_run_ncdiopio_tests = .false.
+
+  ! true => allocate memory for and use a second grain pool. This is meant only for
+  ! software testing of infrastructure to support the AgSys crop model integration. This
+  ! option can be dropped once AgSys is integrated and we have tests of it.
+  logical, public :: for_testing_use_second_grain_pool = .false.
+
+  ! true => allocate memory for two reproductive structure pools and send all reproductive
+  ! C and N to the second reproductive structure pool instead of the grain pool. This is
+  ! meant only for software testing of infrastructure to support the AgSys crop model
+  ! integration. This option can be dropped once AgSys is integrated and we have tests of
+  ! it.
+  logical, public :: for_testing_use_repr_structure_pool = .false.
+
+  ! true => do NOT use grain C/N to replenish the crop seed deficits. This is needed when
+  ! doing software testing to verify that we can get bit-for-bit identical answers when
+  ! using a reproductive structure pool as when using a grain pool (in conjunction with
+  ! for_testing_use_repr_structure_pool). We do this testing to have some tests of the
+  ! infrastructure to support the AgSys crop model integration. This option can be dropped
+  ! if/when we stop doing this software testing, e.g., because we have integrated AgSys
+  ! and have tests of it that make these software infrastructure tests obsolete.
+  logical, public :: for_testing_no_crop_seed_replenishment = .false.
 
   ! Hostname of machine running on
   character(len=256), public :: hostname = ' '                           
@@ -60,13 +80,16 @@ module clm_varctl
   character(len=256), public :: username = ' '                           
 
   ! description of this source
-  character(len=256), public :: source   = "Community Land Model CLM4.0" 
+  character(len=256), public :: source   = "Community Terrestrial Systems Model"
 
   ! version of program
   character(len=256), public :: version  = " "                           
 
   ! dataset conventions
   character(len=256), public :: conventions = "CF-1.0"                   
+
+  ! component name for filenames (history or restart files)
+  character(len=8), public :: compname = 'clm2'
 
   !----------------------------------------------------------
   ! Unit Numbers
@@ -86,12 +109,14 @@ module clm_varctl
 
   character(len=fname_len), public :: finidat    = ' '        ! initial conditions file name
   character(len=fname_len), public :: fsurdat    = ' '        ! surface data file name
-  character(len=fname_len), public :: fatmgrid   = ' '        ! atm grid file name
-  character(len=fname_len), public :: fatmlndfrc = ' '        ! lnd frac file on atm grid
+  character(len=fname_len), public :: hillslope_file = ' '    ! hillslope data file name
   character(len=fname_len), public :: paramfile  = ' '        ! ASCII data file with PFT physiological constants
   character(len=fname_len), public :: nrevsn     = ' '        ! restart data file name for branch run
   character(len=fname_len), public :: fsnowoptics  = ' '      ! snow optical properties file name
   character(len=fname_len), public :: fsnowaging   = ' '      ! snow aging parameters file name
+
+  character(len=fname_len), public :: fatmlndfrc = ' '        ! lnd frac file on atm grid
+                                                              ! only needed for LILAC
 
   !----------------------------------------------------------
   ! Flag to read ndep rather than obtain it from coupler
@@ -111,7 +136,7 @@ module clm_varctl
   ! from finidat if use_init_interp is .true.
 
   character(len=fname_len), public :: finidat_interp_source = ' '
-  character(len=fname_len), public :: finidat_interp_dest   = 'finidat_interp_dest.nc'     
+  character(len=fname_len), public :: finidat_interp_dest   = ''
 
   !----------------------------------------------------------
   ! Crop & Irrigation logic
@@ -120,18 +145,54 @@ module clm_varctl
   ! If prognostic crops are turned on
   logical, public :: use_crop = .false.
 
+  ! Whether we're using the AgSys crop model
+  ! TODO(wjs, 2022-03-30) Add namelist control of this variable (at which point we'll
+  ! need to remove the 'parameter' attribute)
+  logical, public, parameter :: use_crop_agsys = .false.
+
   ! true => separate crop landunit is not created by default
   logical, public :: create_crop_landunit = .false.     
   
+  ! number of hillslopes per landunit
+  integer, public :: nhillslope = 0
+
+  ! maximum number of hillslope columns per landunit
+  integer, public :: max_columns_hillslope = 1
+
   ! do not irrigate by default
   logical, public :: irrigate = .false.            
 
+  ! set saturated excess runoff to zero for crops
+  logical, public :: crop_fsat_equals_zero = .false.
+
+  ! remove this fraction of crop residues to a 1-year product pool (instead of going to litter)
+  real(r8), public :: crop_residue_removal_frac = 0.0
+  
   !----------------------------------------------------------
   ! Other subgrid logic
   !----------------------------------------------------------
 
+  ! true => allocate and run urban landunits everywhere where we have valid urban data
+  logical, public :: run_zero_weight_urban = .false.
+
   ! true => make ALL patches, cols & landunits active (even if weight is 0)
   logical, public :: all_active = .false.          
+
+  ! true => any ocean (i.e., "wetland") points on the surface dataset are converted to
+  ! bare ground (or whatever vegetation is given in that grid cell... but typically this
+  ! will be bare ground)
+  logical, public :: convert_ocean_to_land = .false.
+
+  logical, public :: collapse_urban = .false.  ! true => collapse urban landunits to the dominant urban landunit; default = .false. means "do nothing" i.e. keep all urban landunits as found in the input data
+  integer, public :: n_dom_landunits = -1  ! # of dominant landunits; determines the number of active landunits; default = 0 (set in namelist_defaults_ctsm.xml) means "do nothing"
+  integer, public :: n_dom_pfts = -1  ! # of dominant pfts; determines the number of active pfts; default = 0 (set in namelist_defaults_ctsm.xml) means "do nothing"
+
+  real(r8), public :: toosmall_soil = -1._r8  ! threshold above which the model keeps the soil landunit; default = 0 (set in namelist_defaults_ctsm.xml) means "do nothing"
+  real(r8), public :: toosmall_crop = -1._r8  ! threshold above which the model keeps the crop landunit; default = 0 (set in namelist_defaults_ctsm.xml) means "do nothing"
+  real(r8), public :: toosmall_glacier = -1._r8  ! threshold above which the model keeps the glacier landunit; default = 0 (set in namelist_defaults_ctsm.xml) means "do nothing"
+  real(r8), public :: toosmall_lake = -1._r8  ! threshold above which the model keeps the lake landunit; default = 0 (set in namelist_defaults_ctsm.xml) means "do nothing"
+  real(r8), public :: toosmall_wetland = -1._r8  ! threshold above which the model keeps the wetland landunit; default = 0 (set in namelist_defaults_ctsm.xml) means "do nothing"
+  real(r8), public :: toosmall_urban = -1._r8  ! threshold above which the model keeps any urban landunits that are present; default = 0 (set in namelist_defaults_ctsm.xml) means "do nothing"
 
   !----------------------------------------------------------
   ! BGC logic and datasets
@@ -171,13 +232,52 @@ module clm_varctl
   !----------------------------------------------------------
 
   ! use subgrid fluxes
-  integer,  public :: subgridflag = 1                   
+  logical,  public :: use_subgrid_fluxes = .true.
 
-  ! true => write global average diagnostics to std out
-  logical,  public :: wrtdia       = .false.            
+  ! which snow cover fraction parameterization to use
+  character(len=64), public :: snow_cover_fraction_method
+  ! which snow thermal conductivity parameterization to use
+  character(len=25), public :: snow_thermal_cond_method
+  character(len=25), public :: snow_thermal_cond_glc_method
+  character(len=25), public :: snow_thermal_cond_lake_method
 
   ! atmospheric CO2 molar ratio (by volume) (umol/mol)
   real(r8), public :: co2_ppmv     = 355._r8            !
+
+  ! ozone vegitation stress method, valid values: unset, stress_lombardozzi2015, stress_falk
+  character(len=64), public    :: o3_veg_stress_method = 'unset'
+
+  real(r8), public  :: o3_ppbv = 100._r8
+
+  ! number of wavelength bands used in SNICAR snow albedo calculation
+  integer, public :: snicar_numrad_snw = 5 
+
+  ! type of downward solar radiation spectrum for SNICAR snow albedo calculation
+  ! options:
+  ! mid_latitude_winter, mid_latitude_summer, sub_arctic_winter,
+  ! sub_arctic_summer, summit_greenland_summer, high_mountain_summer;
+  character(len=25), public :: snicar_solarspec = 'mid_latitude_winter'
+
+  ! dust optics type for SNICAR snow albedo calculation
+  ! options:
+  ! sahara: Saharan dust (Balkanski et al., 2007, central hematite)
+  ! san_juan_mtns_colorado: San Juan Mountains dust, CO (Skiles et al, 2017)
+  ! greenland: Greenland dust (Polashenski et al., 2015, central absorptivity)
+  character(len=25), public :: snicar_dust_optics = 'sahara'
+  ! option to turn off aerosol effect in snow in SNICAR
+  logical, public :: snicar_use_aerosol = .true. ! if .false., turn off aerosol deposition flux
+
+  ! option for snow grain shape in SNICAR (He et al. 2017 JC)
+  character(len=25), public :: snicar_snw_shape = 'hexagonal_plate'  ! sphere, spheroid, hexagonal_plate, koch_snowflake
+
+  ! option to activate BC-snow internal mixing in SNICAR (He et al. 2017 JC), ceniln
+  logical, public :: snicar_snobc_intmix = .false.   ! false->external mixing for all BC; true->internal mixing for hydrophilic BC
+
+  ! option to activate dust-snow internal mixing in SNICAR (He et al. 2017 JC), ceniln
+  logical, public :: snicar_snodst_intmix = .false.   ! false->external mixing for all dust; true->internal mixing for all dust
+
+  ! option to activate OC in snow in SNICAR
+  logical, public :: do_sno_oc = .false.  ! control to include organic carbon (OC) in snow
 
   !----------------------------------------------------------
   ! C isotopes
@@ -185,22 +285,98 @@ module clm_varctl
 
   logical, public :: use_c13 = .false.                  ! true => use C-13 model
   logical, public :: use_c14 = .false.                  ! true => use C-14 model
+  !----------------------------------------------------------
+  ! CN matrix
+  !----------------------------------------------------------  
+  logical, public :: spinup_matrixcn = .false.  !.false.              ! true => use acc spinup
+  logical, public :: hist_wrt_matrixcn_diag = .false.!.false.              ! true => use acc spinup
+  ! SASU 
+  integer, public :: nyr_forcing  = 10   ! length of forcing years for the spin up. eg. if DATM_YR_START=1901;DATM_YR_END=1920, then nyr_forcing = 20
+  integer, public :: nyr_SASU     = 1    ! length of each semi-analytic solution. eg. nyr_SASU=5, analytic solutions will be calculated every five years.
+                                         ! nyr_SASU=1: the fastest SASU, but inaccurate; nyr_SASU=nyr_forcing(eg. 20): the lowest SASU but accurate
+  integer, public :: iloop_avg    = -999 ! The restart file will be based on the average of all analytic solutions within the iloop_avg^th loop. 
+                                         ! eg. if nyr_forcing = 20, iloop_avg = 8, the restart file in yr 160 will be based on analytic solutions from yr 141 to 160.
+                                         ! The number of the analytic solutions within one loop depends on ratio between nyr_forcing and nyr_SASU.
+                                         ! eg. if nyr_forcing = 20, nyr_SASU = 5, number of analytic solutions is 20/5=4
+
+  ! BUG(wjs, 2018-10-25, ESCOMP/ctsm#67) There is a bug that causes incorrect values for C
+  ! isotopes if running init_interp from a case without C isotopes to a case with C
+  ! isotopes (https://github.com/ESCOMP/ctsm/issues/67). Normally, an error-check prevents
+  ! you from doing this interpolation (until we have fixed that bug). However, we
+  ! sometimes want to bypass this error-check in system tests. This namelist flag bypasses
+  ! this error-check.
+  logical, public :: for_testing_allow_interp_non_ciso_to_ciso = .false.
+
+  !----------------------------------------------------------
+  !  Surface roughness parameterization
+  !----------------------------------------------------------
+
+  character(len=64), public :: z0param_method  ! ZengWang2007 or Meier2022
+  logical, public :: use_z0m_snowmelt = .false.         ! true => use snow z0m parameterization of Brock2006
 
   !----------------------------------------------------------
   !  FATES switches
   !----------------------------------------------------------
 
-  logical, public :: use_fates = .false.            ! true => use fates
+  logical, public :: use_fates = .false.                                ! true => use fates
 
   ! These are INTERNAL to the FATES module
-  logical, public            :: use_fates_spitfire = .false.           ! true => use spitfire model
-  logical, public            :: use_fates_logging = .false.            ! true => turn on logging module
-  logical, public            :: use_fates_planthydro = .false.         ! true => turn on fates hydro
-  logical, public            :: use_fates_ed_st3   = .false.           ! true => static stand structure
-  logical, public            :: use_fates_ed_prescribed_phys = .false. ! true => prescribed physiology
-  logical, public            :: use_fates_inventory_init = .false.     ! true => initialize fates from inventory
-  character(len=256), public :: fates_inventory_ctrl_filename = ''     ! filename for inventory control
 
+  integer, public            :: fates_seeddisp_cadence = iundef         ! 0 => no seed dispersal
+                                                                        ! 1, 2, 3 => daily, monthly, or yearly dispersal
+  integer, public            :: fates_parteh_mode = -9                  ! 1 => carbon only
+                                                                        ! 2 => C+N+P (not enabled yet)
+                                                                        ! no others enabled
+  integer, public            :: fates_spitfire_mode = 0                
+                                                                        ! 0 for no fire; 1 for constant ignitions;
+                                                                        ! > 1 for external data (lightning and/or anthropogenic ignitions)
+                                                                        ! see bld/namelist_files/namelist_definition_clm4_5.xml for details
+  logical, public            :: use_fates_tree_damage = .false.         ! true => turn on tree damage module
+  character(len=256), public :: fates_harvest_mode = ''                 ! five different harvest modes; see namelist definition
+  character(len=256), public :: fates_stomatal_model = ''               ! stomatal conductance model, Ball-berry or Medlyn
+  character(len=256), public :: fates_stomatal_assimilation = ''        ! net or gross assimilation modes
+  character(len=256), public :: fates_leafresp_model = ''               ! Leaf maintenance respiration model, Ryan or Atkin
+  character(len=256), public :: fates_cstarvation_model = ''            ! linear or exponential function
+  character(len=256), public :: fates_regeneration_model = ''           ! default, TRS, or TRS without seed dynamics
+  character(len=256), public :: fates_radiation_model = ''              ! Norman or two-stream radiation model
+  character(len=256), public :: fates_hydro_solver = ''                 ! 1D Taylor, 2D Picard, 2D Newton
+  character(len=256), public :: fates_photosynth_acclimation = ''       ! nonacclimating, kumarathunge2019
+  character(len=256), public :: fates_electron_transport_model = ''     ! Johnson-Berry 2021 or Farquhar von Caemmerer and Berry 1980
+  logical, public            :: use_fates_planthydro = .false.          ! true => turn on fates hydro
+  logical, public            :: use_fates_cohort_age_tracking = .false. ! true => turn on cohort age tracking
+  logical, public            :: use_fates_ed_st3   = .false.            ! true => static stand structure
+  logical, public            :: use_fates_ed_prescribed_phys = .false.  ! true => prescribed physiology
+  logical, public            :: use_fates_inventory_init = .false.      ! true => initialize fates from inventory
+  logical, public            :: use_fates_fixed_biogeog = .false.       ! true => use fixed biogeography mode
+  logical, public            :: use_fates_nocomp = .false.              ! true => use no comopetition mode
+  logical, public            :: use_fates_daylength_factor = .false.    ! true => enable fates to use host land model daylength factor
+
+
+  ! FATES history dimension level
+  ! fates can produce history at either the daily timescale (dynamics)
+  ! and the model step timescale. It can also generate output on the extra dimension
+  ! Performing this output can be expensive, so we allow different history dimension
+  ! levels.
+  ! The first index is output at the model timescale
+  ! The second index is output at the dynamics (daily) timescale      
+  ! 0 - no output
+  ! 1 - include only column level means (3D)
+  ! 2 - include output that includes the 4th dimension
+  
+  integer, dimension(2), public   :: fates_history_dimlevel = (/2,2/)
+  
+  logical, public            :: use_fates_luh = .false.                 ! true => use FATES landuse data mode
+  logical, public            :: use_fates_lupft = .false.               ! true => use FATES landuse x pft static mapping mode
+  logical, public            :: use_fates_potentialveg = .false.        ! true => FATES potential veg only
+  character(len=256), public :: fluh_timeseries = ''                    ! filename for fates landuse timeseries data
+  character(len=256), public :: flandusepftdat = ''                     ! filename for fates landuse x pft data
+  character(len=256), public :: fates_inventory_ctrl_filename = ''      ! filename for inventory control
+
+  ! FATES SP AND FATES BGC are MUTUTALLY EXCLUSIVE, THEY CAN'T BOTH BE ON
+  ! BUT... THEY CAN BOTH BE OFF (IF FATES IS OFF)
+  logical, public            :: use_fates_sp = .false.                  ! true => use FATES satellite phenology mode
+  logical, public            :: use_fates_bgc = .false.                 ! true => use FATES along with CLM soil biogeochemistry
+  
   !----------------------------------------------------------
   !  LUNA switches		
   !----------------------------------------------------------
@@ -214,19 +390,18 @@ module clm_varctl
   !  appropriate module.
   logical, public :: use_flexibleCN = .false.
   logical, public :: MM_Nuptake_opt = .false.
-  logical, public :: downreg_opt = .true.
-  integer, public :: plant_ndemand_opt = 0
-  logical, public :: substrate_term_opt = .true.
-  logical, public :: nscalar_opt = .true.
-  logical, public :: temp_scalar_opt = .true.
   logical, public :: CNratio_floating = .false.
   logical, public :: lnc_opt = .false.
   logical, public :: reduce_dayl_factor = .false.
   integer, public :: vcmax_opt = 0
-  integer, public :: CN_residual_opt = 0
-  integer, public :: CN_partition_opt = 0
   integer, public :: CN_evergreen_phenology_opt = 0
   integer, public :: carbon_resp_opt = 0
+
+  !----------------------------------------------------------
+  ! prescribed soil moisture streams switch 
+  !----------------------------------------------------------
+
+  logical, public :: use_soil_moisture_streams = .false. ! true => use prescribed soil moisture stream
 
   !----------------------------------------------------------
   ! lai streams switch for Sat. Phenology
@@ -235,11 +410,44 @@ module clm_varctl
   logical, public :: use_lai_streams = .false. ! true => use lai streams in SatellitePhenologyMod.F90
 
   !----------------------------------------------------------
+  ! crop calendar streams switch for CropPhenology
+  !----------------------------------------------------------
+
+  logical, public :: use_cropcal_streams = .false.
+  logical, public :: use_cropcal_rx_swindows = .false.
+  logical, public :: use_cropcal_rx_cultivar_gdds = .false.
+  logical, public :: adapt_cropcal_rx_cultivar_gdds = .false.
+  logical, public :: flush_gdd20 = .false.
+
+  !----------------------------------------------------------
+  ! biomass heat storage switch
+  !----------------------------------------------------------
+
+  logical, public :: use_biomass_heat_storage = .false. ! true => include biomass heat storage in canopy energy budget
+
+  !----------------------------------------------------------
   ! bedrock / soil depth switch
   !----------------------------------------------------------
 
   logical,           public :: use_bedrock = .false. ! true => use spatially variable soil depth
-  character(len=16), public :: soil_layerstruct = '10SL_3.5m'
+  character(len=16), public :: soil_layerstruct_predefined = 'UNSET'
+  real(r8), public :: soil_layerstruct_userdefined(99) = rundef
+  integer, public :: soil_layerstruct_userdefined_nlevsoi = iundef
+
+  !----------------------------------------------------------
+  ! hillslope hydrology switch
+  !----------------------------------------------------------
+
+  logical, public :: use_hillslope = .false. ! true => use multi-column hillslope hydrology
+  logical, public :: downscale_hillslope_meteorology = .false. ! true => downscale meteorological forcing in hillslope model
+  logical, public :: use_hillslope_routing = .false. ! true => use surface water routing in hillslope hydrology
+  logical, public :: hillslope_fsat_equals_zero = .false. ! set saturated excess runoff to zero for hillslope columns
+
+
+  !----------------------------------------------------------
+  ! excess ice physics switch and params
+  !----------------------------------------------------------
+  logical, public :: use_excess_ice = .false. ! true. => use excess ice physics
 
   !----------------------------------------------------------
   ! plant hydraulic stress switch
@@ -248,10 +456,10 @@ module clm_varctl
   logical, public :: use_hydrstress = .false. ! true => use plant hydraulic stress calculation
 
   !----------------------------------------------------------
-  ! dynamic root switch
+  ! FAN (Flow of Agricultural Nitrogen) switch
   !----------------------------------------------------------
 
-  logical, public :: use_dynroot = .false. ! true => use dynamic root module
+  logical, public :: use_fan = .false. ! true => use FAN model
 
   !----------------------------------------------------------
   ! glacier_mec control variables: default values (may be overwritten by namelist)
@@ -301,26 +509,31 @@ module clm_varctl
   ! namelist: write CH4 extra diagnostic output
   logical, public :: hist_wrtch4diag = .false.         
 
+  ! namelist: write list of all history fields to a file for use in documentation
+  logical, public :: hist_fields_list_file = .false.
+
   !----------------------------------------------------------
   ! FATES
   !----------------------------------------------------------
   character(len=fname_len), public :: fates_paramfile  = ' '
+  !----------------------------------------------------------
+  ! SSRE diagnostic
+  !----------------------------------------------------------
+  logical, public :: use_SSRE = .false.   ! flag for SSRE diagnostic
 
   !----------------------------------------------------------
   ! Migration of CPP variables
   !----------------------------------------------------------
 
-  logical, public :: use_lch4            = .false.
-  logical, public :: use_nitrif_denitrif = .false.
-  logical, public :: use_vertsoilc       = .false.
+  logical, public :: use_lch4            = .true.
+  logical, public :: use_nitrif_denitrif = .true.
+  logical, public :: use_nvmovement      = .false.
   logical, public :: use_extralakelayers = .false.
   logical, public :: use_vichydro        = .false.
-  logical, public :: use_century_decomp  = .false.
   logical, public :: use_cn              = .false.
   logical, public :: use_cndv            = .false.
   logical, public :: use_grainproduct    = .false.
   logical, public :: use_fertilizer      = .false.
-  logical, public :: use_ozone           = .false.
   logical, public :: use_snicar_frc      = .false.
   logical, public :: use_vancouver       = .false.
   logical, public :: use_mexicocity      = .false.
@@ -331,7 +544,7 @@ module clm_varctl
   !----------------------------------------------------------
   ! To retrieve namelist
   !----------------------------------------------------------
-  character(len=SHR_KIND_CL), public :: NLFilename_in ! Namelist filename
+  character(len=SHR_KIND_CX), public :: NLFilename_in ! Namelist filename
   !
   logical, private :: clmvarctl_isset = .false.
  !-----------------------------------------------------------------------

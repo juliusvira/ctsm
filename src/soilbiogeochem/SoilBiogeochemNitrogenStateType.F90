@@ -11,14 +11,18 @@ module SoilBiogeochemNitrogenStateType
   use clm_varpar                         , only : ndecomp_cascade_transitions, ndecomp_pools, nlevcan
   use clm_varpar                         , only : nlevdecomp_full, nlevdecomp, nlevsoi
   use clm_varcon                         , only : spval, dzsoi_decomp, zisoi
-  use clm_varctl                         , only : use_nitrif_denitrif, use_vertsoilc, use_century_decomp
+  use clm_varctl                         , only : use_nitrif_denitrif, use_fan, use_fates_bgc
+  use SoilBiogeochemDecompCascadeConType , only : mimics_decomp, century_decomp, decomp_method, use_soil_matrixcn
   use clm_varctl                         , only : iulog, override_bgc_restart_mismatch_dump, spinup_state
   use landunit_varcon                    , only : istcrop, istsoil 
-  use SoilBiogeochemDecompCascadeConType , only : decomp_cascade_con
+  use SoilBiogeochemDecompCascadeConType , only : decomp_cascade_con, use_soil_matrixcn
+  use SoilBiogeochemDecompCascadeConType , only : mimics_decomp, century_decomp, decomp_method
   use LandunitType                       , only : lun                
   use ColumnType                         , only : col                
   use GridcellType                       , only : grc
   use SoilBiogeochemStateType            , only : get_spinup_latitude_term
+  use SparseMatrixMultiplyMod            , only : sparse_matrix_type, vector_type
+  use CNVegNitrogenStateType             , only : cnveg_nitrogenstate_type
   ! 
   ! !PUBLIC TYPES:
   implicit none
@@ -27,6 +31,11 @@ module SoilBiogeochemNitrogenStateType
   type, public :: soilbiogeochem_nitrogenstate_type
 
      real(r8), pointer :: decomp_npools_vr_col         (:,:,:) ! col (gN/m3) vertically-resolved decomposing (litter, cwd, soil) N pools
+     real(r8), pointer :: decomp0_npools_vr_col        (:,:,:) ! col (gN/m3) vertically-resolved N baseline (initial value of this year) in decomposing (litter, cwd, soil) pools in dimension (col,nlev,npools)
+     real(r8), pointer :: decomp_npools_vr_SASUsave_col(:,:,:) ! col (gN/m3) vertically-resolved decomposing (litter, cwd, soil) N pools
+
+     real(r8), pointer :: decomp_soiln_vr_col          (:,:)   ! col (gN/m3) vertically-resolved decomposing total soil N pool
+
      real(r8), pointer :: sminn_vr_col                 (:,:)   ! col (gN/m3) vertically-resolved soil mineral N
      real(r8), pointer :: ntrunc_vr_col                (:,:)   ! col (gN/m3) vertically-resolved column-level sink for N truncation
 
@@ -36,6 +45,65 @@ module SoilBiogeochemNitrogenStateType
      real(r8), pointer :: smin_nh4_vr_col              (:,:)   ! col (gN/m3) vertically-resolved soil mineral NH4
      real(r8), pointer :: smin_nh4_col                 (:)     ! col (gN/m2) soil mineral NH4 pool
 
+     ! FAN
+     real(r8), pointer :: tan_g1_col(:)                        ! col (gN/m2) total ammoniacal N in FAN pool G1
+     real(r8), pointer :: tan_g2_col(:)                        ! col (gN/m2) total ammoniacal N in FAN pool G2
+     real(r8), pointer :: tan_g3_col(:)                        ! col (gN/m2) total ammoniacal N in FAN pool G2
+     
+     real(r8), pointer :: tan_s0_col(:)                        ! col (gN/m2) total ammoniacal N in FAN pool S0
+     real(r8), pointer :: tan_s1_col(:)                        ! col (gN/m2) total ammoniacal N in FAN pool S1
+     real(r8), pointer :: tan_s2_col(:)                        ! col (gN/m2) total ammoniacal N in FAN pool S2
+     real(r8), pointer :: tan_s3_col(:)                        ! col (gN/m2) total ammoniacal N in FAN pool S2
+
+     real(r8), pointer :: tan_f1_col(:)                        ! col (gN/m2) total ammoniacal N in FAN pool F1
+     real(r8), pointer :: tan_f2_col(:)                        ! col (gN/m2) total ammoniacal N in FAN pool F2
+     real(r8), pointer :: tan_f3_col(:)                        ! col (gN/m2) total ammoniacal N in FAN pool F3
+     real(r8), pointer :: tan_f4_col(:)                        ! col (gN/m2) total ammoniacal N in FAN pool F4
+     
+     real(r8), pointer :: fert_u1_col(:)                      ! col (gN/m2) total urea N in FAN pool U1
+     real(r8), pointer :: fert_u2_col(:)                      ! col (gN/m2) total urea N in FAN pool U2
+     
+     real(r8), pointer :: manure_u_grz_col(:)                     ! col (gN/m2) unavailable organic N, grazing
+     real(r8), pointer :: manure_a_grz_col(:)                     ! col (gN/m2) available organic N, grazing
+     real(r8), pointer :: manure_r_grz_col(:)                     ! col (gN/m2) resistant organic N, grazing
+
+     real(r8), pointer :: manure_u_app_col(:)                     ! col (gN/m2) unavailable organic N, application
+     real(r8), pointer :: manure_a_app_col(:)                     ! col (gN/m2) available organic N, application
+     real(r8), pointer :: manure_r_app_col(:)                     ! col (gN/m2) resistant organic N, application
+
+     real(r8), pointer :: fan_grz_fract_col(:)                 ! col unitless fraction of animals grazing
+
+     real(r8), pointer :: fan_totn_col(:)                      ! col (gN/m2) total N in FAN pools
+     
+     real(r8), pointer :: nitrate_g1_col(:)                    ! col (gN/m2) total Nitrate N in FAN pool G1
+     real(r8), pointer :: nitrate_g2_col(:)                    ! col (gN/m2) total Nitrate N in FAN pool G2
+     real(r8), pointer :: nitrate_g3_col(:)                    ! col (gN/m2) total Nitrate N in FAN pool G2
+
+     real(r8), pointer :: nitrate_s0_col(:)                    ! col (gN/m2) total Nitrate N in FAN pool S0
+     real(r8), pointer :: nitrate_s1_col(:)                    ! col (gN/m2) total Nitrate N in FAN pool S1
+     real(r8), pointer :: nitrate_s2_col(:)                    ! col (gN/m2) total Nitrate N in FAN pool S2
+     real(r8), pointer :: nitrate_s3_col(:)                    ! col (gN/m2) total Nitrate N in FAN pool S2
+
+     real(r8), pointer :: nitrate_f1_col(:)                    ! col (gN/m2) total Nitrate N in FAN pool F1
+     real(r8), pointer :: nitrate_f2_col(:)                    ! col (gN/m2) total Nitrate N in FAN pool F2
+     real(r8), pointer :: nitrate_f3_col(:)                    ! col (gN/m2) total Nitrate N in FAN pool F3
+     real(r8), pointer :: nitrate_f4_col(:)                    ! col (gN/m2) total Nitrate N in FAN pool F4
+    
+     real(r8), pointer :: nitrate_totn_col(:)                  ! col (gN/m2) total Nitrate N in FAN pools
+     real(r8), pointer :: CR_col(:)                            ! Canopy reduction coefficient, unitless 
+
+     ! rain pulse for soil NOx 
+     real(r8), pointer :: ldry_vr_col(:,:)                     ! dry period for rain pulses for NOx from nitrification [hours]
+     real(r8), pointer :: nox_rp_vr_col(:,:)                   ! pulsing factor [unitless]
+
+
+     ! TEMPORARY STATE FOR FANv3   
+     real(r8), pointer :: S_fmax_denit_carbonsubstrate_vr_col(:,:)
+     real(r8), pointer :: S_anaerobic_frac_col(:,:)
+     real(r8), pointer :: S_diffus_col(:,:)                      ! col diffusivity (m2/s)
+     real(r8), pointer :: S_soil_co2_prod_col(:,:)
+
+
      ! summary (diagnostic) state variables, not involved in mass balance
      real(r8), pointer :: decomp_npools_col            (:,:)   ! col (gN/m2)  decomposing (litter, cwd, soil) N pools
      real(r8), pointer :: decomp_npools_1m_col         (:,:)   ! col (gN/m2)  diagnostic: decomposing (litter, cwd, soil) N pools to 1 meter
@@ -43,6 +111,7 @@ module SoilBiogeochemNitrogenStateType
      real(r8), pointer :: ntrunc_col                   (:)     ! col (gN/m2) column-level sink for N truncation
      real(r8), pointer :: cwdn_col                     (:)     ! col (gN/m2) Diagnostic: coarse woody debris N
      real(r8), pointer :: totlitn_col                  (:)     ! col (gN/m2) total litter nitrogen
+     real(r8), pointer :: totmicn_col                  (:)     ! col (gN/m2) total microbial nitrogen
      real(r8), pointer :: totsomn_col                  (:)     ! col (gN/m2) total soil organic matter nitrogen
      real(r8), pointer :: totlitn_1m_col               (:)     ! col (gN/m2) total litter nitrogen to 1 meter
      real(r8), pointer :: totsomn_1m_col               (:)     ! col (gN/m2) total soil organic matter nitrogen to 1 meter
@@ -53,6 +122,23 @@ module SoilBiogeochemNitrogenStateType
      real(r8), pointer :: dyn_no3bal_adjustments_col (:) ! (gN/m2) NO3 adjustments to each column made in this timestep via dynamic column area adjustments (only makes sense at the column-level: meaningless if averaged to the gridcell-level)
      real(r8), pointer :: dyn_nh4bal_adjustments_col (:) ! (gN/m2) NH4 adjustments to each column made in this timestep via dynamic column adjustments (only makes sense at the column-level: meaningless if averaged to the gridcell-level)
      real(r8)          :: totvegcthresh                  ! threshold for total vegetation carbon to zero out decomposition pools
+     
+     real(r8), pointer :: totn_col                            (:) ! (gN/m2) total column nitrogen, incl veg
+     real(r8), pointer :: totecosysn_col                      (:) ! (gN/m2) total ecosystem nitrogen, incl veg  
+     real(r8), pointer :: totn_grc                            (:) ! (gN/m2) total gridcell nitrogen
+     
+     ! Matrix-cn
+     real(r8), pointer :: matrix_cap_decomp_npools_col    (:,:)   ! col (gN/m2) N capacity in decomposing (litter, cwd, soil) N pools in dimension (col,npools)
+     real(r8), pointer :: matrix_cap_decomp_npools_vr_col (:,:,:) ! col (gN/m3) vertically-resolved N capacity in decomposing (litter, cwd, soil) pools in dimension(col,nlev,npools)
+     real(r8), pointer :: in_nacc                         (:,:)   ! col (gN/m3/yr) accumulated litter fall N input per year in dimension(col,nlev*npools)
+     real(r8), pointer :: in_nacc_2d                      (:,:,:) ! col (gN/m3/yr) accumulated litter fall N input per year in dimension(col,nlev,npools)
+     real(r8), pointer :: tran_nacc                       (:,:,:) ! col (gN/m3/yr) accumulated N transfers from j to i (col,i,j) per year in dimension(col,nlev*npools,nlev*npools)
+     real(r8), pointer :: vert_up_tran_nacc               (:,:,:) ! col (gN/m3/yr) accumulated upward vertical N transport in dimension(col,nlev,npools)
+     real(r8), pointer :: vert_down_tran_nacc             (:,:,:) ! col (gN/m3/yr) accumulated downward vertical N transport in dimension(col,nlev,npools)
+     real(r8), pointer :: exit_nacc                       (:,:,:) ! col (gN/m3/yr) accumulated exit N in dimension(col,nlev,npools)
+     real(r8), pointer :: hori_tran_nacc                  (:,:,:) ! col (gN/m3/yr) accumulated N transport between pools at the same level in dimension(col,nlev,ntransfers)
+     type(sparse_matrix_type) :: AKXnacc                          ! col (gN/m3/yr) accumulated N transfers from j to i (col,i,j) per year in dimension(col,nlev*npools,nlev*npools) in sparse matrix type
+     type(vector_type) :: matrix_Ninter                           ! col (gN/m3) vertically-resolved decomposing (litter, cwd, soil) N pools in dimension(col,nlev*npools) in vector type
 
    contains
 
@@ -70,6 +156,7 @@ module SoilBiogeochemNitrogenStateType
 
   character(len=*), parameter, private :: sourcefile = &
        __FILE__
+  
   !------------------------------------------------------------------------
 
 contains
@@ -117,6 +204,7 @@ contains
     allocate(this%sminn_col            (begc:endc))                   ; this%sminn_col            (:)   = nan
     allocate(this%ntrunc_col           (begc:endc))                   ; this%ntrunc_col           (:)   = nan
     allocate(this%totlitn_col          (begc:endc))                   ; this%totlitn_col          (:)   = nan
+    allocate(this%totmicn_col          (begc:endc))                   ; this%totmicn_col          (:)   = nan
     allocate(this%totsomn_col          (begc:endc))                   ; this%totsomn_col          (:)   = nan
     allocate(this%totlitn_1m_col       (begc:endc))                   ; this%totlitn_1m_col       (:)   = nan
     allocate(this%totsomn_1m_col       (begc:endc))                   ; this%totsomn_1m_col       (:)   = nan
@@ -125,10 +213,101 @@ contains
     allocate(this%dyn_nh4bal_adjustments_col (begc:endc)) ; this%dyn_nh4bal_adjustments_col (:) = nan
     allocate(this%decomp_npools_col    (begc:endc,1:ndecomp_pools))   ; this%decomp_npools_col    (:,:) = nan
     allocate(this%decomp_npools_1m_col (begc:endc,1:ndecomp_pools))   ; this%decomp_npools_1m_col (:,:) = nan
+    if(use_soil_matrixcn)then
+       allocate(this%matrix_cap_decomp_npools_col    (begc:endc,1:ndecomp_pools))   ; this%matrix_cap_decomp_npools_col    (:,:) = nan
+    end if
 
     allocate(this%decomp_npools_vr_col(begc:endc,1:nlevdecomp_full,1:ndecomp_pools));
     this%decomp_npools_vr_col(:,:,:)= nan
+    if(use_soil_matrixcn)then
+       allocate(this%matrix_cap_decomp_npools_vr_col(begc:endc,1:nlevdecomp_full,1:ndecomp_pools));
+       this%matrix_cap_decomp_npools_vr_col(:,:,:)= nan
+! for matrix-spinup
+       allocate(this%decomp0_npools_vr_col(begc:endc,1:nlevdecomp_full,1:ndecomp_pools));
+       this%decomp0_npools_vr_col(:,:,:)= nan
+       allocate(this%decomp_npools_vr_SASUsave_col(begc:endc,1:nlevdecomp_full,1:ndecomp_pools));
+       this%decomp_npools_vr_SASUsave_col(:,:,:)= nan
+       allocate(this%in_nacc(begc:endc,1:nlevdecomp*ndecomp_pools))
+       this%in_nacc(:,:)= nan
+       allocate(this%tran_nacc(begc:endc,1:nlevdecomp*ndecomp_pools,1:nlevdecomp*ndecomp_pools))
+       this%tran_nacc(:,:,:)= nan
 
+       allocate(this%in_nacc_2d(begc:endc,1:nlevdecomp_full,1:ndecomp_pools))
+       this%in_nacc_2d(:,:,:)= nan
+       allocate(this%vert_up_tran_nacc(begc:endc,1:nlevdecomp_full,1:ndecomp_pools))
+       this%vert_up_tran_nacc(:,:,:)= nan
+       allocate(this%vert_down_tran_nacc(begc:endc,1:nlevdecomp_full,1:ndecomp_pools))
+       this%vert_down_tran_nacc(:,:,:)= nan
+       allocate(this%exit_nacc(begc:endc,1:nlevdecomp_full,1:ndecomp_pools))
+       this%exit_nacc(:,:,:)= nan
+       allocate(this%hori_tran_nacc(begc:endc,1:nlevdecomp_full,1:ndecomp_cascade_transitions))
+       this%hori_tran_nacc(:,:,:)= nan
+       call this%AKXnacc%InitSM(ndecomp_pools*nlevdecomp,begc,endc,decomp_cascade_con%n_all_entries)
+       call this%matrix_Ninter%InitV (ndecomp_pools*nlevdecomp,begc,endc)
+    end if
+    allocate(this%decomp_soiln_vr_col(begc:endc,1:nlevdecomp_full))
+    this%decomp_soiln_vr_col(:,:)= nan
+
+    if (use_fan) then
+       allocate(this%tan_g1_col(begc:endc)) ; this%tan_g1_col(:) = nan
+       allocate(this%tan_g2_col(begc:endc)) ; this%tan_g2_col(:) = nan
+       allocate(this%tan_g3_col(begc:endc)) ; this%tan_g3_col(:) = nan
+       allocate(this%tan_s0_col(begc:endc)) ; this%tan_s0_col(:) = nan
+       allocate(this%tan_s1_col(begc:endc)) ; this%tan_s1_col(:) = nan
+       allocate(this%tan_s2_col(begc:endc)) ; this%tan_s2_col(:) = nan
+       allocate(this%tan_s3_col(begc:endc)) ; this%tan_s3_col(:) = nan
+       allocate(this%tan_f1_col(begc:endc)) ; this%tan_f1_col(:) = nan
+       allocate(this%tan_f2_col(begc:endc)) ; this%tan_f2_col(:) = nan
+       allocate(this%tan_f3_col(begc:endc)) ; this%tan_f3_col(:) = nan
+       allocate(this%tan_f4_col(begc:endc)) ; this%tan_f4_col(:) = nan
+       allocate(this%fert_u1_col(begc:endc)) ; this%fert_u1_col(:) = nan
+       allocate(this%fert_u2_col(begc:endc)) ; this%fert_u2_col(:) = nan
+
+       allocate(this%manure_u_grz_col(begc:endc)) ; this%manure_u_grz_col(:) = nan
+       allocate(this%manure_a_grz_col(begc:endc)) ; this%manure_a_grz_col(:) = nan
+       allocate(this%manure_r_grz_col(begc:endc)) ; this%manure_r_grz_col(:) = nan
+
+       allocate(this%manure_u_app_col(begc:endc)) ; this%manure_u_app_col(:) = nan
+       allocate(this%manure_a_app_col(begc:endc)) ; this%manure_a_app_col(:) = nan
+       allocate(this%manure_r_app_col(begc:endc)) ; this%manure_r_app_col(:) = nan
+
+       allocate(this%fan_grz_fract_col(begc:endc)) ; this%fan_grz_fract_col(:) = nan
+       
+       allocate(this%nitrate_g1_col(begc:endc)) ; this%nitrate_g1_col(:) = nan
+       allocate(this%nitrate_g2_col(begc:endc)) ; this%nitrate_g2_col(:) = nan 
+       allocate(this%nitrate_g3_col(begc:endc)) ; this%nitrate_g3_col(:) = nan
+       allocate(this%nitrate_s0_col(begc:endc)) ; this%nitrate_s0_col(:) = nan
+       allocate(this%nitrate_s1_col(begc:endc)) ; this%nitrate_s1_col(:) = nan
+       allocate(this%nitrate_s2_col(begc:endc)) ; this%nitrate_s2_col(:) = nan
+       allocate(this%nitrate_s3_col(begc:endc)) ; this%nitrate_s3_col(:) = nan
+       allocate(this%nitrate_f1_col(begc:endc)) ; this%nitrate_f1_col(:) = nan
+       allocate(this%nitrate_f2_col(begc:endc)) ; this%nitrate_f2_col(:) = nan
+       allocate(this%nitrate_f3_col(begc:endc)) ; this%nitrate_f3_col(:) = nan
+       allocate(this%nitrate_f4_col(begc:endc)) ; this%nitrate_f4_col(:) = nan
+       allocate(this%CR_col(begc:endc)) ; this%CR_col(:) = nan
+      
+       allocate(this%S_fmax_denit_carbonsubstrate_vr_col(begc:endc,1:nlevdecomp_full)) ;
+                this%S_fmax_denit_carbonsubstrate_vr_col(:,:) = nan
+       allocate(this%S_anaerobic_frac_col(begc:endc,1:nlevdecomp_full)) ; 
+                this%S_anaerobic_frac_col(:,:) = spval
+       allocate(this%S_diffus_col(begc:endc,1:nlevdecomp_full)) ; 
+                this%S_diffus_col(:,:) = spval
+       allocate(this%S_soil_co2_prod_col(begc:endc,1:nlevdecomp_full)) ; 
+                this%S_soil_co2_prod_col(:,:) = nan
+
+    end if
+    ! Always allocate FAN total N, stays 0 if FAN is inactive.
+    allocate(this%fan_totn_col(begc:endc)) ; this%fan_totn_col(:) = nan
+    allocate(this%nitrate_totn_col(begc:endc)) ; this%nitrate_totn_col(:) = nan
+
+    allocate(this%totn_col                               (begc:endc)) ; this%totn_col                            (:) = nan
+    allocate(this%totecosysn_col                         (begc:endc)) ; this%totecosysn_col                      (:) = nan
+    allocate(this%totn_grc                 (bounds%begg:bounds%endg)) ; this%totn_grc                            (:) = nan
+ 
+    !soil nox-rain pulse
+    allocate(this%ldry_vr_col          (begc:endc,1:nlevdecomp_full)) ; this%ldry_vr_col                       (:,:) = nan
+    allocate(this%nox_rp_vr_col        (begc:endc,1:nlevdecomp_full))  ; this%nox_rp_vr_col                    (:,:) = nan
+ 
   end subroutine InitAllocate
 
   !------------------------------------------------------------------------
@@ -156,35 +335,69 @@ contains
     character(100)    :: longname
     real(r8), pointer :: data1dptr(:)   ! temp. pointer for slicing larger arrays
     real(r8), pointer :: data2dptr(:,:) ! temp. pointer for slicing larger arrays
+    ! Switch to quickly enable/disable FAN N pools in output
+    character(len=*), parameter :: fanpools_default = 'inactive'
+
     !---------------------------------------------------------------------
 
     begc = bounds%begc; endc = bounds%endc
 
     if ( nlevdecomp_full > 1 ) then
+       this%decomp_soiln_vr_col(begc:endc,:) = spval
+       call hist_addfld2d (fname='SOILN_vr', units='gN/m^3',  type2d='levdcmp', &
+            avgflag='A', long_name='SOIL N (vertically resolved)', &
+            ptr_col=this%decomp_soiln_vr_col)
+    end if
+
+    if ( nlevdecomp_full > 1 ) then
        this%decomp_npools_vr_col(begc:endc,:,:) = spval
        this%decomp_npools_1m_col(begc:endc,:) = spval
+       if(use_soil_matrixcn)then
+          this%matrix_cap_decomp_npools_vr_col(begc:endc,:,:) = spval
+       end if
     end if
     this%decomp_npools_col(begc:endc,:) = spval
+    if(use_soil_matrixcn)then
+       this%matrix_cap_decomp_npools_col(begc:endc,:) = spval
+    end if
     do l  = 1, ndecomp_pools
        if ( nlevdecomp_full > 1 ) then
           data2dptr => this%decomp_npools_vr_col(:,:,l)
-          fieldname = trim(decomp_cascade_con%decomp_pool_name_history(l))//'N_vr'
+          fieldname = trim(decomp_cascade_con%decomp_pool_name_history(l))//'_N_vr'
           longname =  trim(decomp_cascade_con%decomp_pool_name_history(l))//' N (vertically resolved)'
           call hist_addfld2d (fname=fieldname, units='gN/m^3',  type2d='levdcmp', &
                avgflag='A', long_name=longname, &
                ptr_col=data2dptr)
+          if(use_soil_matrixcn)then
+             data2dptr => this%matrix_cap_decomp_npools_vr_col(:,:,l)
+             fieldname = trim(decomp_cascade_con%decomp_pool_name_history(l))//'N_Cap_vr'
+             longname =  trim(decomp_cascade_con%decomp_pool_name_history(l))//' N capacity (vertically resolved)'
+             call hist_addfld2d (fname=fieldname, units='gN/m^3',  type2d='levdcmp', &
+                  avgflag='I', long_name=longname, &
+                  ptr_col=data2dptr)
+          end if
        endif
 
        data1dptr => this%decomp_npools_col(:,l)
-       fieldname = trim(decomp_cascade_con%decomp_pool_name_history(l))//'N'
+       fieldname = trim(decomp_cascade_con%decomp_pool_name_history(l))//'_N'
        longname =  trim(decomp_cascade_con%decomp_pool_name_history(l))//' N'
        call hist_addfld1d (fname=fieldname, units='gN/m^2', &
             avgflag='A', long_name=longname, &
             ptr_col=data1dptr)
+       if(nlevdecomp_full .eq. 1)then
+          if(use_soil_matrixcn)then
+             data1dptr => this%matrix_cap_decomp_npools_col(:,l)
+             fieldname = trim(decomp_cascade_con%decomp_pool_name_history(l))//'N_Cap'
+             longname =  trim(decomp_cascade_con%decomp_pool_name_history(l))//' N capacity'
+             call hist_addfld1d (fname=fieldname, units='gN/m^2', &
+                  avgflag='I', long_name=longname, &
+                  ptr_col=data1dptr)
+          end if
+       end if
 
        if ( nlevdecomp_full > 1 ) then
           data1dptr => this%decomp_npools_1m_col(:,l)
-          fieldname = trim(decomp_cascade_con%decomp_pool_name_history(l))//'N_1m'
+          fieldname = trim(decomp_cascade_con%decomp_pool_name_history(l))//'_N_1m'
           longname =  trim(decomp_cascade_con%decomp_pool_name_history(l))//' N to 1 meter'
           call hist_addfld1d (fname=fieldname, units='gN/m^2', &
                avgflag='A', long_name=longname, &
@@ -265,6 +478,13 @@ contains
          avgflag='A', long_name='total litter N', &
          ptr_col=this%totlitn_col)
 
+    if (decomp_method == mimics_decomp ) then
+       this%totmicn_col(begc:endc) = spval
+       call hist_addfld1d (fname='TOTMICN', units='gN/m^2', &
+         avgflag='A', long_name='total microbial N', &
+         ptr_col=this%totmicn_col)
+    end if
+
     this%totsomn_col(begc:endc) = spval
     call hist_addfld1d (fname='TOTSOMN', units='gN/m^2', &
          avgflag='A', long_name='total soil organic matter N', &
@@ -277,6 +497,200 @@ contains
          &only makes sense at the column level: should not be averaged to gridcell', &
          ptr_col=this%dyn_nbal_adjustments_col, default='inactive')
 
+    if (use_fan) then
+       this%tan_g1_col(begc:endc) = spval
+       call hist_addfld1d (fname='TAN_G1', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool G1', &
+            ptr_col=this%tan_g1_col, default=fanpools_default)
+
+       this%tan_g2_col(begc:endc) = spval
+       call hist_addfld1d (fname='TAN_G2', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool G2', &
+            ptr_col=this%tan_g2_col, default=fanpools_default)
+
+       this%tan_g3_col(begc:endc) = spval
+       call hist_addfld1d (fname='TAN_G3', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool G3', &
+            ptr_col=this%tan_g3_col, default=fanpools_default)
+       
+       this%tan_f1_col(begc:endc) = spval
+       call hist_addfld1d (fname='TAN_F1', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool F1', &
+            ptr_col=this%tan_f1_col, default=fanpools_default)
+
+       this%tan_f2_col(begc:endc) = spval
+       call hist_addfld1d (fname='TAN_F2', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool F2', &
+            ptr_col=this%tan_f2_col, default=fanpools_default)
+
+       this%tan_f3_col(begc:endc) = spval
+       call hist_addfld1d (fname='TAN_F3', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool F3', &
+            ptr_col=this%tan_f3_col, default=fanpools_default)
+
+       this%tan_f4_col(begc:endc) = spval
+       call hist_addfld1d (fname='TAN_F4', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool F4', &
+            ptr_col=this%tan_f4_col, default=fanpools_default)
+
+       this%fert_u1_col(begc:endc) = spval
+       call hist_addfld1d (fname='FERT_U1', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool U1', &
+            ptr_col=this%fert_u1_col, default=fanpools_default)
+
+       this%fert_u2_col(begc:endc) = spval
+       call hist_addfld1d (fname='FERT_U2', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool U2', &
+            ptr_col=this%fert_u2_col, default=fanpools_default)
+       
+       this%tan_s0_col(begc:endc) = spval
+       call hist_addfld1d (fname='TAN_S0', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool S0', &
+            ptr_col=this%tan_s0_col, default=fanpools_default)
+
+       this%tan_s1_col(begc:endc) = spval
+       call hist_addfld1d (fname='TAN_S1', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool S1', &
+            ptr_col=this%tan_s1_col, default=fanpools_default)
+
+       this%tan_s2_col(begc:endc) = spval
+       call hist_addfld1d (fname='TAN_S2', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool S2', &
+            ptr_col=this%tan_s2_col, default=fanpools_default)
+
+       this%tan_s3_col(begc:endc) = spval
+       call hist_addfld1d (fname='TAN_S3', units='gN/m^2', &
+            avgflag='A', long_name='Total ammoniacal nitrogen in FAN pool S3', &
+            ptr_col=this%tan_s3_col, default=fanpools_default)
+
+       this%manure_u_grz_col(begc:endc) = spval
+       call hist_addfld1d (fname='MANURE_U_GRZ', units='gN/m^2', &
+            avgflag='A', long_name='Unavailable manure nitrogen, grazing', &
+            ptr_col=this%manure_u_grz_col, default=fanpools_default)
+
+       this%manure_a_grz_col(begc:endc) = spval
+       call hist_addfld1d (fname='MANURE_A_GRZ', units='gN/m^2', &
+            avgflag='A', long_name='Available manure nitrogen, grazing', &
+            ptr_col=this%manure_a_grz_col, default=fanpools_default)
+       
+       this%manure_r_grz_col(begc:endc) = spval
+       call hist_addfld1d (fname='MANURE_R_GRZ', units='gN/m^2', &
+            avgflag='A', long_name='Resistant manure nitrogen, grazing', &
+            ptr_col=this%manure_r_grz_col, default=fanpools_default)
+
+       this%manure_u_app_col(begc:endc) = spval
+       call hist_addfld1d (fname='MANURE_U_APP', units='gN/m^2', &
+            avgflag='A', long_name='Unavailable manure nitrogen, application', &
+            ptr_col=this%manure_u_app_col, default=fanpools_default)
+
+       this%manure_a_app_col(begc:endc) = spval
+       call hist_addfld1d (fname='MANURE_A_APP', units='gN/m^2', &
+            avgflag='A', long_name='Available manure nitrogen, application', &
+            ptr_col=this%manure_a_app_col, default=fanpools_default)
+       
+       this%manure_r_app_col(begc:endc) = spval
+       call hist_addfld1d (fname='MANURE_R_APP', units='gN/m^2', &
+            avgflag='A', long_name='Resistant manure nitrogen, application', &
+            ptr_col=this%manure_r_app_col, default=fanpools_default)
+
+       this%fan_grz_fract_col(begc:endc) = spval
+       call hist_addfld1d (fname='FAN_GRZ_FRACT', units='', &
+            avgflag='A', long_name='Fraction of animals grazing', &
+            ptr_col=this%fan_grz_fract_col)
+      
+       this%nitrate_g1_col(begc:endc) = spval
+       call hist_addfld1d (fname='NITRATE_G1', units='gN/m2', &
+            avgflag='A', long_name='total Nitrate N in FAN pool G1', &
+            ptr_col=this%nitrate_g1_col, default=fanpools_default)
+
+       this%nitrate_g2_col(begc:endc) = spval
+       call hist_addfld1d (fname='NITRATE_G2', units='gN/m2', &
+            avgflag='A', long_name='total Nitrate N in FAN pool G2', &
+            ptr_col=this%nitrate_g2_col, default=fanpools_default)
+
+       this%nitrate_g3_col(begc:endc) = spval
+       call hist_addfld1d (fname='NITRATE_G3', units='gN/m2', &
+            avgflag='A', long_name='total Nitrate N in FAN pool G3', &
+            ptr_col=this%nitrate_g3_col, default=fanpools_default)
+
+       this%nitrate_s0_col(begc:endc) = spval
+       call hist_addfld1d (fname='NITRATE_S0', units='gN/m2', &
+            avgflag='A', long_name='total Nitrate N in FAN pool S0', &
+            ptr_col=this%nitrate_s0_col, default=fanpools_default)
+
+       this%nitrate_s1_col(begc:endc) = spval
+       call hist_addfld1d (fname='NITRATE_S1', units='gN/m2', &
+            avgflag='A', long_name='total Nitrate N in FAN pool S1', &
+            ptr_col=this%nitrate_s1_col, default=fanpools_default)
+
+       this%nitrate_s2_col(begc:endc) = spval
+       call hist_addfld1d (fname='NITRATE_S2', units='gN/m2', &
+            avgflag='A', long_name='total Nitrate N in FAN pool S2', &
+            ptr_col=this%nitrate_s2_col, default=fanpools_default)
+
+       this%nitrate_s3_col(begc:endc) = spval
+       call hist_addfld1d (fname='NITRATE_S3', units='gN/m2', &
+            avgflag='A', long_name='total Nitrate N in FAN pool S3', &
+            ptr_col=this%nitrate_s3_col, default=fanpools_default)
+
+       this%nitrate_f1_col(begc:endc) = spval
+       call hist_addfld1d (fname='NITRATE_F1', units='gN/m2', &
+            avgflag='A', long_name='total Nitrate N in FAN pool F1', &
+            ptr_col=this%nitrate_f1_col, default=fanpools_default)
+ 
+       this%nitrate_f2_col(begc:endc) = spval
+       call hist_addfld1d (fname='NITRATE_F2', units='gN/m2', &
+            avgflag='A', long_name='total Nitrate N in FAN pool F2', &
+            ptr_col=this%nitrate_f2_col, default=fanpools_default)
+
+       this%nitrate_f3_col(begc:endc) = spval
+       call hist_addfld1d (fname='NITRATE_F3', units='gN/m2', &
+            avgflag='A', long_name='total Nitrate N in FAN pool F3', &
+            ptr_col=this%nitrate_f3_col, default=fanpools_default)
+
+       this%nitrate_f4_col(begc:endc) = spval
+       call hist_addfld1d (fname='NITRATE_F4', units='gN/m2', &
+            avgflag='A', long_name='total Nitrate N in FAN pool F4', &
+            ptr_col=this%nitrate_f4_col, default=fanpools_default) 
+      
+       this%CR_col(begc:endc) = spval
+       call hist_addfld1d( fname='CR', units='unitless', &
+            avgflag='A', long_name='Canopy reduction coefficient', &
+            ptr_col=this%CR_col, default='inactive')
+ 
+       this%S_fmax_denit_carbonsubstrate_vr_col(begc:endc,:) = spval
+       call hist_addfld_decomp (fname='S_FMAX_DENIT_CARBONSUBSTRATE', units='gN/m^3/s', type2d='levdcmp', &
+            avgflag='A', long_name='S_FMAX_DENIT_CARBONSUBSTRATE', &
+            ptr_col=this%S_fmax_denit_carbonsubstrate_vr_col, default='inactive')
+
+       this%S_anaerobic_frac_col(begc:endc,:) = spval
+       call hist_addfld_decomp (fname='S_anaerobic_frac', units='m3/m3', type2d='levdcmp', &
+            avgflag='A', long_name='S_anaerobic_frac', &
+            ptr_col=this%S_anaerobic_frac_col, default='inactive')
+
+       this%S_diffus_col(begc:endc,:) = spval
+       call hist_addfld_decomp (fname='S_diffus', units='m^2/s', type2d='levdcmp', &
+            avgflag='A', long_name='S_diffusivity', &
+            ptr_col=this%S_diffus_col, default='inactive') 
+
+       this%S_soil_co2_prod_col(begc:endc,:) = spval
+       call hist_addfld_decomp (fname='S_soil_co2_prod', units='ugC/gsoil/day', type2d='levdcmp', &
+            avgflag='A', long_name='S_soil_co2_prod', &
+            ptr_col=this%S_soil_co2_prod_col, default='inactive')
+
+    end if
+
+    ! The FAN total N is always allocated but may be zero.
+    this%fan_totn_col(begc:endc) = spval
+    call hist_addfld1d (fname='FAN_TOTN', units='gN/m2', &
+         avgflag='A', long_name='FAN total N', &
+         ptr_col=this%fan_totn_col, default='inactive')
+   
+    this%nitrate_totn_col(begc:endc) = spval 
+    call hist_addfld1d (fname='NITRATE_TOTN', units='gN/m2', &
+         avgflag='A', long_name='nitrate total N)', &
+         ptr_col=this%nitrate_totn_col, default='inactive') 
+    
     if (use_nitrif_denitrif) then
        call hist_addfld1d (fname='DYN_COL_SOIL_ADJUSTMENTS_NO3', units='gN/m^2', &
             avgflag='SUM', &
@@ -290,6 +704,17 @@ contains
             &only makes sense at the column level: should not be averaged to gridcell', &
             ptr_col=this%dyn_nh4bal_adjustments_col, default='inactive')
     end if
+
+    this%totecosysn_col(begc:endc) = spval
+    call hist_addfld1d (fname='TOTECOSYSN', units='gN/m^2', &
+         avgflag='A', long_name='total ecosystem N, excluding product pools', &
+         ptr_col=this%totecosysn_col)
+
+    this%totn_col(begc:endc) = spval
+    call hist_addfld1d (fname='TOTCOLN', units='gN/m^2', &
+         avgflag='A', long_name='total column-level N, excluding product pools', &
+         ptr_col=this%totn_col)
+    
   end subroutine InitHistory
 
   !-----------------------------------------------------------------------
@@ -315,12 +740,17 @@ contains
     integer :: special_col   (bounds%endc-bounds%begc+1) ! special landunit filter - columns
     !------------------------------------------------------------------------
 
-    SHR_ASSERT_ALL((ubound(decomp_cpools_col)    == (/bounds%endc,ndecomp_pools/)),                 errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(decomp_cpools_1m_col) == (/bounds%endc,ndecomp_pools/)),                 errMsg(sourcefile, __LINE__))
-    SHR_ASSERT_ALL((ubound(decomp_cpools_vr_col) == (/bounds%endc,nlevdecomp_full,ndecomp_pools/)), errMsg(sourcefile, __LINE__))
+    SHR_ASSERT_ALL_FL((ubound(decomp_cpools_col)    == (/bounds%endc,ndecomp_pools/)),                 sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(decomp_cpools_1m_col) == (/bounds%endc,ndecomp_pools/)),                 sourcefile, __LINE__)
+    SHR_ASSERT_ALL_FL((ubound(decomp_cpools_vr_col) == (/bounds%endc,nlevdecomp_full,ndecomp_pools/)), sourcefile, __LINE__)
 
     do c = bounds%begc, bounds%endc
        l = col%landunit(c)
+       ! matrix-spinup
+       if(use_soil_matrixcn)then
+          this%in_nacc(c,:) = 0._r8
+       end if
+
        if (lun%itype(l) == istsoil .or. lun%itype(l) == istcrop) then
 
           ! column nitrogen state variables
@@ -329,15 +759,50 @@ contains
           do j = 1, nlevdecomp
              do k = 1, ndecomp_pools
                 this%decomp_npools_vr_col(c,j,k) = decomp_cpools_vr_col(c,j,k) / decomp_cascade_con%initial_cn_ratio(k)
-             end do
+                if(use_soil_matrixcn)then
+                   this%matrix_cap_decomp_npools_vr_col(c,j,k) = decomp_cpools_vr_col(c,j,k) / decomp_cascade_con%initial_cn_ratio(k)
+                   this%in_nacc_2d(c,j,k) = 0._r8
+                   this%vert_up_tran_nacc(c,j,k) = 0._r8
+                   this%vert_down_tran_nacc(c,j,k) = 0._r8
+                   this%exit_nacc(c,j,k) = 0._r8
+                   this%decomp0_npools_vr_col(c,j,k) = max(this%decomp_npools_vr_col(c,j,k),1.e-30_r8)
+                   this%decomp_npools_vr_SASUsave_col(c,j,k) = 0._r8
+                end if
+            end do
+            if(use_soil_matrixcn)then
+               do k = 1, ndecomp_cascade_transitions
+                  this%hori_tran_nacc(c,j,k) = 0._r8
+               end do
+            end if
+
              this%sminn_vr_col(c,j) = 0._r8
              this%ntrunc_vr_col(c,j) = 0._r8
           end do
+
+          if(use_soil_matrixcn)then
+             do j = 1,decomp_cascade_con%n_all_entries
+                this%AKXnacc%M(c,j) = 0._r8
+             end do
+          end if
+ 
           if ( nlevdecomp > 1 ) then
              do j = nlevdecomp+1, nlevdecomp_full
                 do k = 1, ndecomp_pools
                    this%decomp_npools_vr_col(c,j,k) = 0._r8
+                   if(use_soil_matrixcn)then
+                      this%matrix_cap_decomp_npools_vr_col(c,j,k) = 0._r8
+                      this%in_nacc_2d(c,j,k) = 0._r8
+                      this%vert_up_tran_nacc(c,j,k) = 0._r8
+                      this%vert_down_tran_nacc(c,j,k) = 0._r8
+                      this%exit_nacc(c,j,k) = 0._r8
+                      this%decomp0_npools_vr_col(c,j,k) = this%decomp_npools_vr_col(c,j,k)
+                   end if
                 end do
+                if(use_soil_matrixcn)then
+                   do k = 1, ndecomp_cascade_transitions
+                      this%hori_tran_nacc(c,j,k) = 0._r8
+                   end do
+                end if
                 this%sminn_vr_col(c,j) = 0._r8
                 this%ntrunc_vr_col(c,j) = 0._r8
              end do
@@ -345,22 +810,74 @@ contains
           do k = 1, ndecomp_pools
              this%decomp_npools_col(c,k)    = decomp_cpools_col(c,k)    / decomp_cascade_con%initial_cn_ratio(k)
              this%decomp_npools_1m_col(c,k) = decomp_cpools_1m_col(c,k) / decomp_cascade_con%initial_cn_ratio(k)
+             if(use_soil_matrixcn)then
+                this%matrix_cap_decomp_npools_col(c,k)    = decomp_cpools_col(c,k)    / decomp_cascade_con%initial_cn_ratio(k)
+             end if
           end do
 
           if (use_nitrif_denitrif) then
              do j = 1, nlevdecomp_full
                 this%smin_nh4_vr_col(c,j) = 0._r8
                 this%smin_no3_vr_col(c,j) = 0._r8
+                this%ldry_vr_col(c,j)     = 0._r8
+                this%nox_rp_vr_col(c,j)   = 0._r8
              end do
              this%smin_nh4_col(c) = 0._r8
              this%smin_no3_col(c) = 0._r8
           end if
           this%totlitn_col(c)    = 0._r8
+          this%totmicn_col(c)    = 0._r8
           this%totsomn_col(c)    = 0._r8
           this%totlitn_1m_col(c) = 0._r8
           this%totsomn_1m_col(c) = 0._r8
           this%cwdn_col(c)       = 0._r8
 
+          if ( use_fan ) then
+             this%tan_g1_col(c) = 0.0_r8
+             this%tan_g2_col(c) = 0.0_r8
+             this%tan_g3_col(c) = 0.0_r8
+             this%tan_s0_col(c) = 0.0_r8
+             this%tan_s1_col(c) = 0.0_r8
+             this%tan_s2_col(c) = 0.0_r8
+             this%tan_s3_col(c) = 0.0_r8
+             this%tan_f1_col(c) = 0.0_r8
+             this%tan_f2_col(c) = 0.0_r8
+             this%tan_f3_col(c) = 0.0_r8
+             this%tan_f4_col(c) = 0.0_r8
+             this%fert_u1_col(c) = 0.0_r8
+             this%fert_u2_col(c) = 0.0_r8
+
+             this%manure_u_grz_col(c) = 0.0_r8
+             this%manure_a_grz_col(c) = 0.0_r8
+             this%manure_r_grz_col(c) = 0.0_r8
+             
+             this%manure_u_app_col(c) = 0.0_r8
+             this%manure_a_app_col(c) = 0.0_r8
+             this%manure_r_app_col(c) = 0.0_r8
+
+             this%fan_grz_fract_col(c) = 0.0_r8
+            
+             this%nitrate_g1_col(c) = 0.0_r8
+             this%nitrate_g2_col(c) = 0.0_r8
+             this%nitrate_g3_col(c) = 0.0_r8
+             this%nitrate_s0_col(c) = 0.0_r8 
+             this%nitrate_s1_col(c) = 0.0_r8
+             this%nitrate_s2_col(c) = 0.0_r8
+             this%nitrate_s3_col(c) = 0.0_r8
+             this%nitrate_f1_col(c) = 0.0_r8
+             this%nitrate_f2_col(c) = 0.0_r8
+             this%nitrate_f3_col(c) = 0.0_r8
+             this%nitrate_f4_col(c) = 0.0_r8
+             this%CR_col(c) = 0.0_r8
+             do j = 1, nlevdecomp_full
+                this%S_fmax_denit_carbonsubstrate_vr_col(c,j) = 0.0_r8
+                this%S_anaerobic_frac_col(c,j) = 0.0_r8
+                this%S_diffus_col(c,j)         = 0.0_r8
+                this%S_soil_co2_prod_col(c,j)  = 0.0_r8
+             end do
+          end if
+          this%fan_totn_col(c) = 0.0_r8
+          this%nitrate_totn_col(c) = 0.0_r8
        end if
     end do
 
@@ -375,6 +892,21 @@ contains
        end if
     end do
 
+    do c = bounds%begc, bounds%endc
+       l = col%landunit(c)
+       if (lun%itype(l) == istsoil .or. lun%itype(l) == istcrop) then
+          ! total nitrogen pools
+          this%totecosysn_col(c) = 0._r8
+          this%totn_col(c)       = 0._r8
+       end if
+    end do
+
+
+    do g = bounds%begg, bounds%endg
+       this%totn_grc(g)  = 0._r8
+    end do
+    
+    
     call this%SetValues (num_column=num_special_col, filter_column=special_col, value_column=0._r8)
 
   end subroutine InitCold
@@ -400,11 +932,12 @@ contains
 
     !
     ! !LOCAL VARIABLES:
-    integer            :: i,j,k,l,c
+    integer            :: i,j,k,l,c,fc
     logical            :: readvar
     integer            :: idata
     logical            :: exit_spinup = .false.
     logical            :: enter_spinup = .false.
+    logical            :: found = .false.
     real(r8)           :: m          ! multiplier for the exit_spinup code
     real(r8), pointer  :: ptr2d(:,:) ! temp. pointers for slicing larger arrays
     real(r8), pointer  :: ptr1d(:)   ! temp. pointers for slicing larger arrays
@@ -415,22 +948,16 @@ contains
     integer            :: restart_file_spinup_state 
     ! flags for comparing the model and restart decomposition cascades
     integer            :: decomp_cascade_state, restart_file_decomp_cascade_state 
+    integer            :: i_decomp,j_decomp,i_lev,j_lev
     !------------------------------------------------------------------------
 
     ! sminn
-    if (use_vertsoilc) then
-       ptr2d => this%sminn_vr_col
-       call restartvar(ncid=ncid, flag=flag, varname="sminn_vr", xtype=ncd_double,  &
-            dim1name='column', dim2name='levgrnd', switchdim=.true., &
-            long_name='',  units='', fill_value=spval, &
-            interpinic_flag='interp', readvar=readvar, data=ptr2d)
-    else
-       ptr1d => this%sminn_vr_col(:,1)
-       call restartvar(ncid=ncid, flag=flag, varname="sminn", xtype=ncd_double,  &
-            dim1name='column', &
-            long_name='',  units='', fill_value=spval, &
-            interpinic_flag='interp' , readvar=readvar, data=ptr1d)
-    end if
+    ptr2d => this%sminn_vr_col
+    call restartvar(ncid=ncid, flag=flag, varname="sminn_vr", xtype=ncd_double,  &
+         dim1name='column', dim2name='levgrnd', switchdim=.true., &
+         long_name='',  units='gN/m3', fill_value=spval, &
+         scale_by_thickness=.false., &
+         interpinic_flag='interp', readvar=readvar, data=ptr2d)
     if (flag=='read' .and. .not. readvar) then
        call endrun(msg='ERROR::'//trim(varname)//' is required on an initialization dataset'//&
             errMsg(sourcefile, __LINE__))
@@ -439,74 +966,305 @@ contains
     ! decomposing N pools
     do k = 1, ndecomp_pools
        varname=trim(decomp_cascade_con%decomp_pool_name_restart(k))//'n'
-       if (use_vertsoilc) then
-          ptr2d => this%decomp_npools_vr_col(:,:,k)
-          call restartvar(ncid=ncid, flag=flag, varname=trim(varname)//"_vr", xtype=ncd_double, &
-               dim1name='column', dim2name='levgrnd', switchdim=.true., &
-               long_name='', units='', &
-               interpinic_flag='interp', readvar=readvar, data=ptr2d) 
-       else
-          ptr1d => this%decomp_npools_vr_col(:,1,k)
-          call restartvar(ncid=ncid, flag=flag, varname=varname, xtype=ncd_double,  &
-               dim1name='column', &
-               long_name='',  units='', fill_value=spval, &
-               interpinic_flag='interp' , readvar=readvar, data=ptr1d)
-       end if
+       ptr2d => this%decomp_npools_vr_col(:,:,k)
+       call restartvar(ncid=ncid, flag=flag, varname=trim(varname)//"_vr", xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='', units='gN/m3', &
+            scale_by_thickness=.false., &
+            interpinic_flag='interp', readvar=readvar, data=ptr2d) 
        if (flag=='read' .and. .not. readvar) then
           call endrun(msg='ERROR:: '//trim(varname)//' is required on an initialization dataset'//&
                errMsg(sourcefile, __LINE__))
        end if
     end do
+    if(use_soil_matrixcn)then
+       if(flag=='write')then
+          do i = 1,ndecomp_pools
+             do j = 1,nlevdecomp
+                this%in_nacc_2d(:,j,i) = this%in_nacc(:,j+(i-1)*nlevdecomp)
+             end do
+          end do
+          do i = 1,decomp_cascade_con%n_all_entries
+             found = .false.
+             j_lev    = mod(decomp_cascade_con%all_j(i) - 1,nlevdecomp)  + 1
+             j_decomp = (decomp_cascade_con%all_j(i) - j_lev)/nlevdecomp + 1
+             i_lev    = mod(decomp_cascade_con%all_i(i) - 1,nlevdecomp)  + 1
+             i_decomp = (decomp_cascade_con%all_i(i) - i_lev)/nlevdecomp + 1
+             if(i_decomp .eq. j_decomp .and. j_lev - i_lev .eq. 1)then
+                this%vert_up_tran_nacc(:,i_lev,i_decomp) = this%AKXnacc%M(:,i)
+                found = .true.
+             else
+                if(i_decomp .eq. j_decomp .and. i_lev - j_lev .eq. 1)then
+                   this%vert_down_tran_nacc(:,i_lev,i_decomp) =  this%AKXnacc%M(:,i)
+                   found = .true.
+                else
+                   if(i_decomp .eq. j_decomp .and. i_lev .eq. j_lev)then
+                      this%exit_nacc(:,i_lev,i_decomp) = this%AKXnacc%M(:,i)
+                      found = .true.
+                   else
+                      do k=1,ndecomp_cascade_transitions
+                         if(i_decomp .ne. j_decomp .and. i_lev .eq. j_lev .and. &
+                            i_decomp .eq. decomp_cascade_con%cascade_receiver_pool(k) .and. &
+                            j_decomp .eq. decomp_cascade_con%cascade_donor_pool(k) .and. .not. found)then
+                            this%hori_tran_nacc(:,i_lev,k) = this%AKXnacc%M(:,i)
+                            found = .true.
+                         end if
+                      end do
+                   end if
+                end if
+             end if
+             if(.not. found) write(iulog,*) 'Error in storing matrix restart variables',i,i_decomp,j_decomp,i_lev,j_lev
+          end do
+       end if
 
-    if (use_vertsoilc) then
-       ptr2d => this%ntrunc_vr_col
-       call restartvar(ncid=ncid, flag=flag, varname="col_ntrunc_vr", xtype=ncd_double,  &
-            dim1name='column', dim2name='levgrnd', switchdim=.true., &
-            long_name='',  units='', fill_value=spval, &
-            interpinic_flag='interp', readvar=readvar, data=ptr2d)
-    else
-       ptr1d => this%ntrunc_vr_col(:,1)
-       call restartvar(ncid=ncid, flag=flag, varname="col_ntrunc", xtype=ncd_double,  &
-            dim1name='column', &
-            long_name='',  units='', fill_value=spval, &
-            interpinic_flag='interp' , readvar=readvar, data=ptr1d)
+       do k = 1, ndecomp_pools
+          varname=trim(decomp_cascade_con%decomp_pool_name_restart(k))//'n'
+          ptr2d => this%matrix_cap_decomp_npools_vr_col(:,:,k)
+          call restartvar(ncid=ncid, flag=flag, varname=trim(varname)//"_Cap_vr", xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., scale_by_thickness=.false., &
+            long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=ptr2d)  
+          ptr2d => this%decomp0_npools_vr_col(:,:,k)
+          call restartvar(ncid=ncid, flag=flag, varname=trim(varname)//"0_vr", xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., scale_by_thickness=.false., &
+            long_name='', units='', &
+            interpinic_flag='interp', readvar=readvar, data=ptr2d)   
+          ptr2d => this%in_nacc_2d(:,:,k)
+          call restartvar(ncid=ncid, flag=flag, varname=trim(varname)//"_input_nacc_vr", xtype=ncd_double,  &
+             dim1name='column', dim2name='levgrnd', switchdim=.true., &
+             long_name='',  units='', scale_by_thickness=.false., &
+             interpinic_flag='interp', readvar=readvar, data=ptr2d)
+          ptr2d => this%vert_up_tran_nacc(:,:,k)
+          call restartvar(ncid=ncid, flag=flag, varname=trim(varname)//"_vert_up_tran_nacc_vr", xtype=ncd_double,  &
+             dim1name='column', dim2name='levgrnd', switchdim=.true., &
+             long_name='',  units='', scale_by_thickness=.false., &
+             interpinic_flag='interp', readvar=readvar, data=ptr2d)
+          ptr2d => this%vert_down_tran_nacc(:,:,k)
+          call restartvar(ncid=ncid, flag=flag, varname=trim(varname)//"_vert_down_tran_nacc_vr", xtype=ncd_double,  &
+             dim1name='column', dim2name='levgrnd', switchdim=.true., &
+             long_name='',  units='', scale_by_thickness=.false., &
+             interpinic_flag='interp', readvar=readvar, data=ptr2d)
+          ptr2d => this%exit_nacc(:,:,k)
+          call restartvar(ncid=ncid, flag=flag, varname=trim(varname)//"_exit_nacc_vr", xtype=ncd_double,  &
+             dim1name='column', dim2name='levgrnd', switchdim=.true., &
+             long_name='',  units='', scale_by_thickness=.false., &
+             interpinic_flag='interp', readvar=readvar, data=ptr2d)
+       end do
+
+       do i = 1, ndecomp_cascade_transitions
+          varname=trim(decomp_cascade_con%cascade_step_name(i))//'n'
+          ptr2d => this%hori_tran_nacc(:,:,i)
+          call restartvar(ncid=ncid, flag=flag, varname=trim(varname)//"_hori_tran_nacc_vr", xtype=ncd_double,  &
+              dim1name='column', dim2name='levgrnd', switchdim=.true., &
+              long_name='',  units='', scale_by_thickness=.false., &
+              interpinic_flag='interp', readvar=readvar, data=ptr2d)
+       end do
     end if
+
+    if(use_soil_matrixcn)then
+       if(flag=='read')then
+          do i = 1,ndecomp_pools
+             do j = 1,nlevdecomp
+                this%in_nacc(:,j+(i-1)*nlevdecomp) = this%in_nacc_2d(:,j,i)
+             end do
+          end do
+          do i = 1,decomp_cascade_con%n_all_entries
+             found = .false.
+             j_lev    = mod(decomp_cascade_con%all_j(i) - 1,nlevdecomp)  + 1
+             j_decomp = (decomp_cascade_con%all_j(i) - j_lev)/nlevdecomp + 1
+             i_lev    = mod(decomp_cascade_con%all_i(i) - 1,nlevdecomp)  + 1
+             i_decomp = (decomp_cascade_con%all_i(i) - i_lev)/nlevdecomp + 1
+             if(i_decomp .eq. j_decomp .and. j_lev - i_lev .eq. 1)then
+                this%AKXnacc%M(:,i) = this%vert_up_tran_nacc(:,i_lev,i_decomp) 
+                found = .true.
+             else
+                if(i_decomp .eq. j_decomp .and. i_lev - j_lev .eq. 1)then
+                   this%AKXnacc%M(:,i) = this%vert_down_tran_nacc(:,i_lev,i_decomp) 
+                   found = .true.
+                else
+                   if(i_decomp .eq. j_decomp .and. i_lev .eq. j_lev)then
+                      this%AKXnacc%M(:,i) = this%exit_nacc(:,i_lev,i_decomp) 
+                      found = .true.
+                   else
+                      do k=1,ndecomp_cascade_transitions
+                         if(i_decomp .ne. j_decomp .and. i_lev .eq. j_lev .and. &
+                            i_decomp .eq. decomp_cascade_con%cascade_receiver_pool(k) .and. &
+                            j_decomp .eq. decomp_cascade_con%cascade_donor_pool(k) .and. .not. found)then
+                            this%AKXnacc%M(:,i) = this%hori_tran_nacc(:,i_lev,k) 
+                            found = .true.
+                         end if
+                      end do
+                   end if
+                end if
+             end if
+             if(.not. found) write(iulog,*) 'Error in storing matrix restart variables',i
+          end do
+       end if
+    end if
+          
+    ptr2d => this%ntrunc_vr_col
+    call restartvar(ncid=ncid, flag=flag, varname="col_ntrunc_vr", xtype=ncd_double,  &
+         dim1name='column', dim2name='levgrnd', switchdim=.true., &
+         long_name='',  units='gN/m3', fill_value=spval, &
+         scale_by_thickness=.false., &
+         interpinic_flag='interp', readvar=readvar, data=ptr2d)
 
     if (use_nitrif_denitrif) then
        ! smin_no3_vr
-       if (use_vertsoilc) then
-          ptr2d => this%smin_no3_vr_col(:,:)
-          call restartvar(ncid=ncid, flag=flag, varname='smin_no3_vr', xtype=ncd_double, &
-               dim1name='column', dim2name='levgrnd', switchdim=.true., &
-               long_name='', units='', &
-               interpinic_flag='interp', readvar=readvar, data=ptr2d)
-       else
-          ptr1d => this%smin_no3_vr_col(:,1)
-          call restartvar(ncid=ncid, flag=flag, varname='smin_no3', xtype=ncd_double, &
-               dim1name='column', &
-               long_name='', units='', &
-               interpinic_flag='interp', readvar=readvar, data=ptr1d)
-       end if
+       ptr2d => this%smin_no3_vr_col(:,:)
+       call restartvar(ncid=ncid, flag=flag, varname='smin_no3_vr', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='', units='gN/m3', &
+            scale_by_thickness=.false., &
+            interpinic_flag='interp', readvar=readvar, data=ptr2d)
        if (flag=='read' .and. .not. readvar) then
           call endrun(msg= 'ERROR:: smin_no3_vr'//' is required on an initialization dataset' )
        end if
     end if
 
+    if ( use_fan ) then
+
+       call restartvar(ncid=ncid, flag=flag, varname='tan_g1', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%tan_g1_col)
+       call restartvar(ncid=ncid, flag=flag, varname='tan_g2', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%tan_g2_col)
+       call restartvar(ncid=ncid, flag=flag, varname='tan_g3', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%tan_g3_col)
+       
+       call restartvar(ncid=ncid, flag=flag, varname='tan_s0', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%tan_s0_col)
+       call restartvar(ncid=ncid, flag=flag, varname='tan_s1', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%tan_s1_col)
+       call restartvar(ncid=ncid, flag=flag, varname='tan_s2', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%tan_s2_col)
+       call restartvar(ncid=ncid, flag=flag, varname='tan_s3', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%tan_s3_col)
+
+       call restartvar(ncid=ncid, flag=flag, varname='tan_f1', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%tan_f1_col)
+       call restartvar(ncid=ncid, flag=flag, varname='tan_f2', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%tan_f2_col)
+       call restartvar(ncid=ncid, flag=flag, varname='tan_f3', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%tan_f3_col)
+       call restartvar(ncid=ncid, flag=flag, varname='tan_f4', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%tan_f4_col)
+
+       call restartvar(ncid=ncid, flag=flag, varname='fert_u1', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%fert_u1_col)
+       call restartvar(ncid=ncid, flag=flag, varname='fert_u2', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%fert_u2_col)
+
+       call restartvar(ncid=ncid, flag=flag, varname='manure_u_grz', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%manure_u_grz_col)
+       call restartvar(ncid=ncid, flag=flag, varname='manure_a_grz', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%manure_a_grz_col)
+       call restartvar(ncid=ncid, flag=flag, varname='manure_r_grz', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%manure_r_grz_col)
+
+       call restartvar(ncid=ncid, flag=flag, varname='manure_u_app', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%manure_u_app_col)
+       call restartvar(ncid=ncid, flag=flag, varname='manure_a_app', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%manure_a_app_col)
+       call restartvar(ncid=ncid, flag=flag, varname='manure_r_app', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%manure_r_app_col)
+
+       call restartvar(ncid=ncid, flag=flag, varname='fan_grz_fract', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%fan_grz_fract_col)
+
+       call restartvar(ncid=ncid, flag=flag, varname='nitrate_g1', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%nitrate_g1_col)
+       call restartvar(ncid=ncid, flag=flag, varname='nitrate_g2', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%nitrate_g2_col)
+       call restartvar(ncid=ncid, flag=flag, varname='nitrate_g3', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%nitrate_g3_col)
+       call restartvar(ncid=ncid, flag=flag, varname='nitrate_s0', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%nitrate_s0_col)
+       call restartvar(ncid=ncid, flag=flag, varname='nitrate_s1', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%nitrate_s1_col)
+       call restartvar(ncid=ncid, flag=flag, varname='nitrate_s2', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%nitrate_s2_col)
+       call restartvar(ncid=ncid, flag=flag, varname='nitrate_s3', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%nitrate_s3_col)
+       call restartvar(ncid=ncid, flag=flag, varname='nitrate_f1', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%nitrate_f1_col)
+       call restartvar(ncid=ncid, flag=flag, varname='nitrate_f2', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%nitrate_f2_col)
+       call restartvar(ncid=ncid, flag=flag, varname='nitrate_f3', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%nitrate_f3_col)
+       call restartvar(ncid=ncid, flag=flag, varname='nitrate_f4', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%nitrate_f4_col)
+      
+       call restartvar(ncid=ncid, flag=flag, varname='CR', xtype=ncd_double, &
+                     dim1name='column', long_name='', units='', &
+                     interpinic_flag='interp', readvar=readvar, data=this%CR_col) 
+       call restartvar(ncid=ncid, flag=flag, varname='S_fmax_denit_carbonsubstrate', xtype=ncd_double, &
+                      dim1name='column', dim2name='levgrnd', switchdim=.true., &
+                      long_name='', units='',  scale_by_thickness=.false., &
+                      interpinic_flag='interp', readvar=readvar, data=this%S_fmax_denit_carbonsubstrate_vr_col)
+
+       call restartvar(ncid=ncid, flag=flag, varname='S_anaerobic_frac', xtype=ncd_double, &
+                      dim1name='column', dim2name='levgrnd', switchdim=.true., &
+                      long_name='', units='',  scale_by_thickness=.false., &
+                      interpinic_flag='interp', readvar=readvar, data=this%S_anaerobic_frac_col)
+
+       call restartvar(ncid=ncid, flag=flag, varname='S_diffus', xtype=ncd_double, &
+                      dim1name='column', dim2name='levgrnd', switchdim=.true., &
+                      long_name='', units='',  scale_by_thickness=.false., &
+                      interpinic_flag='interp', readvar=readvar, data=this%S_diffus_col)
+
+       call restartvar(ncid=ncid, flag=flag, varname='S_soil_co2_prod', xtype=ncd_double, &
+                      dim1name='column', dim2name='levgrnd', switchdim=.true., &
+                      long_name='', units='',  scale_by_thickness=.false., &
+                      interpinic_flag='interp', readvar=readvar, data=this%S_soil_co2_prod_col)
+
+    end if
+    call restartvar(ncid=ncid, flag=flag, varname='fan_totn', xtype=ncd_double, &
+         dim1name='column', long_name='', units='', &
+         interpinic_flag='interp', readvar=readvar, data=this%fan_totn_col)
+
+    call restartvar(ncid=ncid, flag=flag, varname='nitrate_totn', xtype=ncd_double, &
+         dim1name='column', long_name='', units='', &
+         interpinic_flag='interp', readvar=readvar, data=this%nitrate_totn_col)
+
     if (use_nitrif_denitrif) then
        ! smin_nh4
-       if (use_vertsoilc) then
-          ptr2d => this%smin_nh4_vr_col(:,:)
-          call restartvar(ncid=ncid, flag=flag, varname='smin_nh4_vr', xtype=ncd_double, &
-               dim1name='column', dim2name='levgrnd', switchdim=.true., &
-               long_name='', units='', &
-               interpinic_flag='interp', readvar=readvar, data=ptr2d) 
-       else
-          ptr1d => this%smin_nh4_vr_col(:,1)
-          call restartvar(ncid=ncid, flag=flag, varname='smin_nh4', xtype=ncd_double, &
-               dim1name='column', &
-               long_name='', units='', &
-               interpinic_flag='interp', readvar=readvar, data=ptr1d)
-       end if
+       ptr2d => this%smin_nh4_vr_col(:,:)
+       call restartvar(ncid=ncid, flag=flag, varname='smin_nh4_vr', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='', units='gN/m3', &
+            scale_by_thickness=.false., &
+            interpinic_flag='interp', readvar=readvar, data=ptr2d) 
        if (flag=='read' .and. .not. readvar) then
           call endrun(msg= 'ERROR:: smin_nh4_vr'//' is required on an initialization dataset' )
        end if
@@ -516,8 +1274,10 @@ contains
     ! matches what the restart file was generated with.  
     ! add info about the SOM decomposition cascade
 
-    if (use_century_decomp) then
+    if (decomp_method == century_decomp ) then
        decomp_cascade_state = 1
+    else if (decomp_method == mimics_decomp ) then
+       decomp_cascade_state = 2
     else
        decomp_cascade_state = 0
     end if
@@ -679,11 +1439,53 @@ contains
           this%smin_nh4_col(i) = value_column
        end if
        this%totlitn_col(i)     = value_column
+       this%totmicn_col(i)     = value_column
        this%totsomn_col(i)     = value_column
        this%totsomn_1m_col(i)  = value_column
        this%totlitn_1m_col(i)  = value_column
+       this%fan_totn_col(i)    = value_column
+       this%nitrate_totn_col(i) = value_column
+       if (use_fan) then
+          this%tan_g1_col(i)   = value_column
+          this%tan_g2_col(i)   = value_column
+          this%tan_g3_col(i)   = value_column
+          this%tan_s0_col(i)   = value_column
+          this%tan_s1_col(i)   = value_column
+          this%tan_s2_col(i)   = value_column
+          this%tan_s3_col(i)   = value_column
+          this%tan_f1_col(i)   = value_column
+          this%tan_f2_col(i)   = value_column
+          this%tan_f3_col(i)   = value_column
+          this%tan_f4_col(i)   = value_column
+          this%fert_u1_col(i)  = value_column
+          this%fert_u2_col(i)  = value_column
+          this%manure_u_grz_col(i) = value_column
+          this%manure_a_grz_col(i) = value_column
+          this%manure_r_grz_col(i) = value_column
+          this%manure_u_app_col(i) = value_column
+          this%manure_a_app_col(i) = value_column
+          this%manure_r_app_col(i) = value_column
+          this%nitrate_g1_col(i) = value_column
+          this%nitrate_g2_col(i) = value_column
+          this%nitrate_g3_col(i) = value_column
+          this%nitrate_s0_col(i) = value_column
+          this%nitrate_s1_col(i) = value_column
+          this%nitrate_s2_col(i) = value_column
+          this%nitrate_s3_col(i) = value_column
+          this%nitrate_f1_col(i) = value_column
+          this%nitrate_f2_col(i) = value_column
+          this%nitrate_f3_col(i) = value_column
+          this%nitrate_f4_col(i) = value_column
+          this%CR_col(i) =value_column
+          do j = 1, nlevdecomp_full
+            this%S_fmax_denit_carbonsubstrate_vr_col(i,j) = value_column
+            this%S_anaerobic_frac_col(i,j) = value_column
+            this%S_diffus_col(i,j)         = value_column
+            this%S_soil_co2_prod_col(i,j)  = value_column
+          end do 
+       end if
     end do
-
+    
     do j = 1,nlevdecomp_full
        do fi = 1,num_column
           i = filter_column(fi)
@@ -692,6 +1494,8 @@ contains
           if (use_nitrif_denitrif) then
              this%smin_no3_vr_col(i,j) = value_column
              this%smin_nh4_vr_col(i,j) = value_column
+             this%ldry_vr_col(i,j)     = value_column
+             this%nox_rp_vr_col(i,j)   = value_column
           end if
        end do
     end do
@@ -702,6 +1506,9 @@ contains
           i = filter_column(fi)
           this%decomp_npools_col(i,k)    = value_column
           this%decomp_npools_1m_col(i,k) = value_column
+          if(use_soil_matrixcn)then
+             this%matrix_cap_decomp_npools_col(i,k)    = value_column
+          end if
        end do
     end do
 
@@ -711,25 +1518,76 @@ contains
           do fi = 1,num_column
              i = filter_column(fi)
              this%decomp_npools_vr_col(i,j,k) = value_column
+             if(use_soil_matrixcn)then
+                this%matrix_cap_decomp_npools_vr_col(i,j,k) = value_column
+                this%decomp0_npools_vr_col(i,j,k) = value_column
+             end if
           end do
        end do
     end do
 
+    do fi = 1,num_column
+       i = filter_column(fi)
+       this%totecosysn_col(i)                                            = value_column
+       this%totn_col(i)                                                  = value_column
+    end do
+    
+    ! Set values for the matrix solution
+    if(use_soil_matrixcn)then
+       do j = 1,nlevdecomp
+          do k = 1, ndecomp_pools
+             do fi = 1, num_column
+                i = filter_column(fi)
+                this%in_nacc_2d(i,j,k)          = value_column
+                this%vert_up_tran_nacc(i,j,k)   = value_column
+                this%vert_down_tran_nacc(i,j,k) = value_column
+                this%exit_nacc(i,j,k) = value_column
+             end do
+          end do
+          do k = 1, ndecomp_cascade_transitions
+             do fi = 1, num_column
+                i = filter_column(fi)
+                this%hori_tran_nacc(i,j,k)   = value_column
+             end do
+          end do
+       end do
+    end if
+
+    if(use_soil_matrixcn)then
+       do j = 1,decomp_cascade_con%n_all_entries
+          do fi = 1, num_column
+             i = filter_column(fi)
+             this%AKXnacc%M(i,j) = value_column
+          end do
+       end do
+    end if
+
   end subroutine SetValues
 
   !-----------------------------------------------------------------------
-  subroutine Summary(this, bounds, num_allc, filter_allc)
+
+  subroutine Summary(this, bounds, num_allc, filter_allc, num_bgc_soilc, filter_bgc_soilc, cnveg_nitrogenstate_inst)
+
     !
     ! !ARGUMENTS:
     class (soilbiogeochem_nitrogenstate_type) :: this
     type(bounds_type) , intent(in) :: bounds  
-    integer           , intent(in) :: num_allc       ! number of columns in allc filter
-    integer           , intent(in) :: filter_allc(:) ! filter for all active columns
+    integer           , intent(in) :: num_allc       ! number of bgc columns in soilc filter
+    integer           , intent(in) :: filter_allc(:) ! filter for bgc columns
+    integer           , intent(in) :: num_bgc_soilc       ! number of bgc columns in soilc filter
+    integer           , intent(in) :: filter_bgc_soilc(:) ! filter for bgc columns
+    type(cnveg_nitrogenstate_type)    , intent(inout) :: cnveg_nitrogenstate_inst
+
     !
     ! !LOCAL VARIABLES:
     integer  :: c,j,k,l     ! indices
     integer  :: fc          ! lake filter indices
+    integer  :: num_local   ! we do summary on different set when fates is
+                            ! active becuase the CN variables aren't allocated
+                            ! this preserves B4B
     real(r8) :: maxdepth    ! depth to integrate soil variables
+    real(r8) :: totvegn_col ! local total ecosys veg N, allows 0 for fates
+    real(r8) :: ecovegn_col ! local total veg N, allows 0 for fates
     !-----------------------------------------------------------------------
 
    ! vertically integrate NO3 NH4 N2O pools
@@ -749,8 +1607,8 @@ contains
             this%smin_nh4_col(c) = &
                  this%smin_nh4_col(c) + &
                  this%smin_nh4_vr_col(c,j) * dzsoi_decomp(j)
-          end do 
-       end do
+         end do 
+      end do
 
     end if
 
@@ -759,6 +1617,9 @@ contains
       do fc = 1,num_allc
          c = filter_allc(fc)
          this%decomp_npools_col(c,l) = 0._r8
+         if(use_soil_matrixcn)then
+            this%matrix_cap_decomp_npools_col(c,l) = 0._r8
+         end if
       end do
       do j = 1, nlevdecomp
          do fc = 1,num_allc
@@ -766,6 +1627,11 @@ contains
             this%decomp_npools_col(c,l) = &
                  this%decomp_npools_col(c,l) + &
                  this%decomp_npools_vr_col(c,j,l) * dzsoi_decomp(j)
+            if(use_soil_matrixcn)then
+               this%matrix_cap_decomp_npools_col(c,l) = &
+                    this%matrix_cap_decomp_npools_col(c,l) + &
+                    this%matrix_cap_decomp_npools_vr_col(c,j,l) * dzsoi_decomp(j)
+            end if
          end do
       end do
    end do
@@ -801,6 +1667,27 @@ contains
             endif
          end do
       end do
+
+      ! Add soil nitrogen pools together to produce vertically-resolved decomposing total soil N pool
+      if ( nlevdecomp_full > 1 ) then
+         do j = 1, nlevdecomp
+            do fc = 1,num_allc
+               c = filter_allc(fc)
+               this%decomp_soiln_vr_col(c,j) = 0._r8
+            end do
+         end do
+         do l = 1, ndecomp_pools
+            if ( decomp_cascade_con%is_soil(l) ) then
+               do j = 1, nlevdecomp
+                  do fc = 1,num_allc
+                     c = filter_allc(fc)
+                     this%decomp_soiln_vr_col(c,j) = this%decomp_soiln_vr_col(c,j) + &
+                          this%decomp_npools_vr_col(c,j,l)
+                  end do
+               end do
+            end if
+         end do
+      end if
       
       ! total litter nitrogen to 1 meter (TOTLITN_1m)
       do fc = 1,num_allc
@@ -851,6 +1738,22 @@ contains
       end if
    end do
    
+   ! total microbial nitrogen (TOTMICN)
+   do fc = 1,num_allc
+      c = filter_allc(fc)
+      this%totmicn_col(c) = 0._r8
+   end do
+   do l = 1, ndecomp_pools
+      if ( decomp_cascade_con%is_microbe(l) ) then
+         do fc = 1,num_allc
+            c = filter_allc(fc)
+            this%totmicn_col(c) = &
+                 this%totmicn_col(c) + &
+                 this%decomp_npools_col(c,l)
+         end do
+      end if
+   end do
+
    ! total soil organic matter nitrogen (TOTSOMN)
    do fc = 1,num_allc
       c = filter_allc(fc)
@@ -866,21 +1769,6 @@ contains
       end if
    end do
    
-   ! total cwdn
-   do fc = 1,num_allc
-      c = filter_allc(fc)
-      this%cwdn_col(c) = 0._r8
-   end do
-   do l = 1, ndecomp_pools
-      if ( decomp_cascade_con%is_cwd(l) ) then
-         do fc = 1,num_allc
-            c = filter_allc(fc)
-            this%cwdn_col(c) = this%cwdn_col(c) + &
-                 this%decomp_npools_col(c,l)
-         end do
-      end if
-   end do
-
    ! total sminn
    do fc = 1,num_allc
       c = filter_allc(fc)
@@ -907,6 +1795,88 @@ contains
       end do
    end do
 
+   ! fan summary: if we don't update the fan total n here, N balance check would
+   ! use the value from restart file (before land use change update).
+   if (use_fan) then
+      do fc = 1, num_allc
+         c = filter_allc(fc)
+         this%nitrate_totn_col(c)  = this%nitrate_g1_col(c) + this%nitrate_g2_col(c) + &
+                                     this%nitrate_g3_col(c) + this%nitrate_s0_col(c) + & 
+                                     this%nitrate_s1_col(c) + this%nitrate_s2_col(c) + &
+                                     this%nitrate_s3_col(c) + this%nitrate_f1_col(c) + &
+                                     this%nitrate_f2_col(c) + this%nitrate_f3_col(c) + &
+                                     this%nitrate_f4_col(c)
+
+         this%fan_totn_col(c) = this%tan_g1_col(c) + this%tan_g2_col(c) + this%tan_g3_col(c) + &
+                                this%manure_u_grz_col(c) + this%manure_a_grz_col(c) + this%manure_r_grz_col(c) + &
+                                this%tan_s0_col(c) + this%tan_s1_col(c) + this%tan_s2_col(c) + this%tan_s3_col(c) + &
+                                this%manure_u_app_col(c) + this%manure_a_app_col(c) + this%manure_r_app_col(c) + &
+                                this%tan_f1_col(c) + this%tan_f2_col(c) + this%tan_f3_col(c) + this%tan_f4_col(c) + &
+                                this%fert_u1_col(c) + this%fert_u2_col(c)
+
+         ! add the nitrate pools from fanv3 into fan total n pool here
+         this%fan_totn_col(c) = this%fan_totn_col(c) + this%nitrate_totn_col(c)
+      end do
+   end if 
+
+   ! total cwdn
+   do fc = 1,num_allc
+      c = filter_allc(fc)
+      this%cwdn_col(c) = 0._r8
+   end do
+
+   if(use_fates_bgc)then
+      num_local = num_bgc_soilc
+   else
+      num_local = num_allc
+   end if
+   
+   do fc = 1,num_local
+      if(use_fates_bgc) then
+         c = filter_bgc_soilc(fc)
+      else
+         c = filter_allc(fc)
+      end if
+      
+      if(col%is_fates(c)) then
+         totvegn_col = 0._r8
+         ecovegn_col = 0._r8
+      else
+         do l = 1, ndecomp_pools
+            if ( decomp_cascade_con%is_cwd(l) ) then
+               this%cwdn_col(c) = this%cwdn_col(c) + &
+                    this%decomp_npools_col(c,l)
+            end if
+         end do
+         totvegn_col = cnveg_nitrogenstate_inst%totn_p2c_col(c)
+         ecovegn_col = cnveg_nitrogenstate_inst%totvegn_col(c)
+      end if
+      
+      ! total ecosystem nitrogen, including veg (TOTECOSYSN)
+      this%totecosysn_col(c) =    &
+           this%cwdn_col(c)    + &
+           this%totlitn_col(c) + &
+           this%totmicn_col(c) + &
+           this%totsomn_col(c) + &
+           this%sminn_col(c)   + &
+           ecovegn_col 
+      
+      ! total column nitrogen, including patch (TOTCOLN)
+      
+      this%totn_col(c) =  & 
+           this%cwdn_col(c)    + &
+           this%totlitn_col(c) + &
+           this%totmicn_col(c) + &
+           this%totsomn_col(c) + &
+           this%sminn_col(c)   + &
+           this%ntrunc_col(c)  + &
+           totvegn_col
+
+      ! add the fan n to totn pool
+      this%totn_col(c) = this%totn_col(c) + this%fan_totn_col(c)
+ 
+   end do
+   
  end subroutine Summary
 
  !-----------------------------------------------------------------------
@@ -1003,6 +1973,190 @@ contains
       end do
 
    end if
+  
+   if (use_fan) then
+      ! FAN only has one layer, it follow the same column weight of the first layer in CLM.
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%tan_g1_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%tan_g2_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%tan_g3_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%tan_s0_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%tan_s1_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%tan_s2_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%tan_s3_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%tan_f1_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%tan_f2_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%tan_f3_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%tan_f4_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%fert_u1_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))      
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%fert_u2_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%manure_u_grz_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%manure_a_grz_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%manure_r_grz_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%manure_u_app_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%manure_a_app_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%manure_r_app_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%nitrate_g1_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%nitrate_g2_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%nitrate_g3_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%nitrate_s0_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%nitrate_s1_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%nitrate_s2_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%nitrate_s3_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%nitrate_f1_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%nitrate_f2_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%nitrate_f3_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+      call column_state_updater%update_column_state_no_special_handling( &
+           bounds = bounds, &
+           clump_index = clump_index, &
+           var = this%nitrate_f4_col(begc:endc), &
+           adjustment = adjustment_one_level(begc:endc))
+
+   end if 
 
  end subroutine DynamicColumnAdjustments
 

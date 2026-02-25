@@ -7,7 +7,9 @@ module CNFireNoFireMod
   ! module for fire dynamics with fire explicitly turned off
   !
   ! !USES:
-  use shr_kind_mod                       , only : r8 => shr_kind_r8, CL => shr_kind_CL
+  use shr_kind_mod                       , only : r8 => shr_kind_r8
+  use abortutils                         , only : endrun
+  use clm_varctl                         , only : iulog
   use decompMod                          , only : bounds_type
   use atm2lndType                        , only : atm2lnd_type
   use CNVegStateType                     , only : cnveg_state_type
@@ -16,9 +18,13 @@ module CNFireNoFireMod
   use CNVegNitrogenStateType             , only : cnveg_nitrogenstate_type
   use CNVegNitrogenFluxType              , only : cnveg_nitrogenflux_type
   use EnergyFluxType                     , only : energyflux_type
-  use SoilHydrologyType                  , only : soilhydrology_type  
-  use WaterstateType                     , only : waterstate_type
-  use CNFireMethodMod                    , only : cnfire_method_type
+  use SaturatedExcessRunoffMod           , only : saturated_excess_runoff_type
+  use WaterDiagnosticBulkType            , only : waterdiagnosticbulk_type
+  use Wateratm2lndBulkType               , only : wateratm2lndbulk_type
+  use WaterStateBulkType                 , only : waterstatebulk_type
+  use SoilStateType                      , only : soilstate_type
+  use SoilWaterRetentionCurveMod         , only : soil_water_retention_curve_type
+  use FireMethodType                     , only : fire_method_type
   use CNFireBaseMod                      , only : cnfire_base_type
   !
   implicit none
@@ -30,42 +36,69 @@ module CNFireNoFireMod
   type, extends(cnfire_base_type) :: cnfire_nofire_type
     private
   contains
-     !
-     ! !PUBLIC MEMBER FUNCTIONS:
-     procedure, public :: CNFireArea    ! Calculate fire area
+    !
+    ! !PUBLIC MEMBER FUNCTIONS:
+    procedure, public :: need_lightning_and_popdens  ! If need lightning and/or population density (always .false. here)
+    procedure, public :: NoFireInit                  ! Initiialization
+    procedure, public :: FireInit => NoFireInit      ! Initiialization
+    procedure, public :: CNFireArea                  ! Calculate fire area
   end type cnfire_nofire_type
 
-  !
-  ! !PRIVATE MEMBER DATA:
-  !-----------------------------------------------------------------------
-
-  interface cnfire_nofire_type
-     ! initialize a new cnfire_base object
-     module procedure constructor
-  end interface cnfire_nofire_type
-  !-----------------------------------------------------------------------
+  character(len=*), parameter, private :: sourcefile = &
+  __FILE__
 
 contains
 
-  !------------------------------------------------------------------------
-  type(cnfire_nofire_type) function constructor()
+  !-----------------------------------------------------------------------
+  function need_lightning_and_popdens(this)
+    ! !ARGUMENTS:
+    class(cnfire_nofire_type), intent(in) :: this
+    logical :: need_lightning_and_popdens  ! function result
+    !
+    ! !LOCAL VARIABLES:
+
+    character(len=*), parameter :: subname = 'need_lightning_and_popdens'
+    !-----------------------------------------------------------------------
+
+    need_lightning_and_popdens = .false.
+  end function need_lightning_and_popdens
+
+  !-----------------------------------------------------------------------
+  subroutine NoFireInit( this, bounds )
     !
     ! !DESCRIPTION:
-    ! Creates an object of type cnfire_base_type.
+    ! Initialize No Fire module
+    use shr_fire_emis_mod, only : shr_fire_emis_mechcomps_n
+    use shr_log_mod      , only : errMsg => shr_log_errMsg
     ! !ARGUMENTS:
-    constructor%need_lightning_and_popdens = .false.
-  end function constructor
+    class(cnfire_nofire_type) :: this
+    type(bounds_type), intent(in) :: bounds
+
+    if ( shr_fire_emis_mechcomps_n > 0) then
+      write(iulog,*) "Fire emissions can NOT be active for fire_method=nofire" // &
+                  errMsg(sourcefile, __LINE__)
+      call endrun(msg="Having fire emissions on requires fire_method to be something besides nofire" )
+      return
+    end if
+    call this%CNFireInit( bounds )
+
+  end subroutine NoFireInit
+  !-----------------------------------------------------------------------
 
   !-----------------------------------------------------------------------
   subroutine CNFireArea (this, bounds, num_soilc, filter_soilc, num_soilp, filter_soilp, &
-       atm2lnd_inst, energyflux_inst, soilhydrology_inst, waterstate_inst, &
-       cnveg_state_inst, cnveg_carbonstate_inst, totlitc_col, decomp_cpools_vr_col, t_soi17cm_col)
+       num_exposedvegp, filter_exposedvegp, num_noexposedvegp, filter_noexposedvegp, &
+       atm2lnd_inst, energyflux_inst, saturated_excess_runoff_inst, &
+       waterdiagnosticbulk_inst, wateratm2lndbulk_inst, &
+       waterstatebulk_inst, soilstate_inst, soil_water_retention_curve, &
+       crop_inst, cnveg_state_inst, cnveg_carbonstate_inst, totlitc_col, decomp_cpools_vr_col, t_soi17cm_col)
     !
     ! !DESCRIPTION:
     ! Computes column-level burned area 
     !
     ! !USES:
     use subgridAveMod                      , only : p2c
+    use CropType                           , only : crop_type
     !
     ! !ARGUMENTS:
     class(cnfire_nofire_type)                             :: this
@@ -74,12 +107,21 @@ contains
     integer                               , intent(in)    :: filter_soilc(:) ! filter for soil columns
     integer                               , intent(in)    :: num_soilp       ! number of soil patches in filter
     integer                               , intent(in)    :: filter_soilp(:) ! filter for soil patches
+    integer                               , intent(in)    :: num_exposedvegp        ! number of points in filter_exposedvegp
+    integer                               , intent(in)    :: filter_exposedvegp(:)  ! patch filter for non-snow-covered veg
+    integer                               , intent(in)    :: num_noexposedvegp       ! number of points in filter_noexposedvegp
+    integer                               , intent(in)    :: filter_noexposedvegp(:) ! patch filter where frac_veg_nosno is 0
     type(atm2lnd_type)                    , intent(in)    :: atm2lnd_inst
     type(energyflux_type)                 , intent(in)    :: energyflux_inst
-    type(soilhydrology_type)              , intent(in)    :: soilhydrology_inst
-    type(waterstate_type)                 , intent(in)    :: waterstate_inst
+    type(saturated_excess_runoff_type)    , intent(in)    :: saturated_excess_runoff_inst
+    type(waterdiagnosticbulk_type)        , intent(in)    :: waterdiagnosticbulk_inst
+    type(wateratm2lndbulk_type)           , intent(in)    :: wateratm2lndbulk_inst
+    type(waterstatebulk_type)             , intent(in)    :: waterstatebulk_inst
+    type(soilstate_type)                  , intent(in)    :: soilstate_inst
+    class(soil_water_retention_curve_type), intent(in)    :: soil_water_retention_curve
     type(cnveg_state_type)                , intent(inout) :: cnveg_state_inst
     type(cnveg_carbonstate_type)          , intent(inout) :: cnveg_carbonstate_inst
+    type(crop_type)                       , intent(in)    :: crop_inst
     real(r8)                              , intent(in)    :: totlitc_col(bounds%begc:)
     real(r8)                              , intent(in)    :: decomp_cpools_vr_col(bounds%begc:,1:,1:)
     real(r8)                              , intent(in)    :: t_soi17cm_col(bounds%begc:)
