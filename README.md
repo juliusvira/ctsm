@@ -66,6 +66,7 @@ Perturbed Parameter Experiment (PPE) Science team:
 - [Daniel Kennedy] (https://github.com/djk2120)
 - [Linnea Hawkins] (https://github.com/linniahawkins)
 
-FAN Project
-Read README.fan for set up the FAN case
+FAN Project:
 - [jinmuluo] (https://github.com/jinmuluo)
+
+Read README.fan for set up the FAN case
